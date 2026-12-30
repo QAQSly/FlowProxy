@@ -47,6 +47,8 @@ pub struct FlowProxyApp {
     sub_url_input: Entity<InputState>,
     manual_app_input: Entity<InputState>,
     proc_search_input: Entity<InputState>,
+    mixed_port_input: Entity<InputState>,
+    controller_port_input: Entity<InputState>,
 }
 
 impl FlowProxyApp {
@@ -66,6 +68,18 @@ impl FlowProxyApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入进程名（如 WeChat.exe 或 steam.exe）"));
         let proc_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索正在运行的应用或路径..."));
+        let mixed_port_str = settings.mixed_port.to_string();
+        let ctrl_port_str = settings.controller_port.to_string();
+        let mixed_port_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("如 7897");
+            s.set_value(mixed_port_str, window, cx);
+            s
+        });
+        let controller_port_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("如 9097");
+            s.set_value(ctrl_port_str, window, cx);
+            s
+        });
 
         let mut app = Self {
             page: NavPage::Dashboard,
@@ -82,6 +96,8 @@ impl FlowProxyApp {
             sub_url_input,
             manual_app_input,
             proc_search_input,
+            mixed_port_input,
+            controller_port_input,
         };
 
         // 如果系统里已有正在运行的 mihomo 控制器，启动时自动读取一次快照
@@ -154,10 +170,22 @@ impl FlowProxyApp {
             cx.spawn(async move |this, cx| {
                 let res = std::thread::spawn(move || {
                     mihomo.start(&settings)?;
-                    std::thread::sleep(std::time::Duration::from_millis(650));
-                    Ok::<RuntimeSnapshot, anyhow::Error>(MihomoManager::fetch_snapshot(
-                        settings.controller_port,
-                    ))
+                    // 最多等待 15 秒（首次启动 mihomo 可能需要下载 country.mmdb），每 400ms 轮询一次
+                    for _ in 0..38 {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        let snap = MihomoManager::fetch_snapshot(settings.controller_port);
+                        if snap.core_running {
+                            return Ok::<RuntimeSnapshot, anyhow::Error>(snap);
+                        }
+                        if !mihomo.is_child_running() {
+                            let detail = MihomoManager::read_last_log_line()
+                                .unwrap_or_else(|| "内核进程已提前退出".to_string());
+                            return Err(anyhow::anyhow!("内核启动失败: {}", detail));
+                        }
+                    }
+                    let detail = MihomoManager::read_last_log_line()
+                        .unwrap_or_else(|| "控制端口响应超时（可能仍在下载 GeoIP 数据）".to_string());
+                    Err(anyhow::anyhow!("等待超时: {}", detail))
                 })
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("启动线程异常")));
@@ -523,6 +551,57 @@ impl FlowProxyApp {
             }
         })
         .detach();
+    }
+
+    fn save_port_settings(&mut self, cx: &mut Context<Self>) {
+        let mixed_raw = self.mixed_port_input.read(cx).value().trim().to_string();
+        let ctrl_raw = self
+            .controller_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        let mixed_port: u16 = match mixed_raw.parse() {
+            Ok(p) if p >= 1024 => p,
+            _ => {
+                self.set_toast("混合代理端口必须是 1024~65535 之间的数字", true);
+                cx.notify();
+                return;
+            }
+        };
+        let controller_port: u16 = match ctrl_raw.parse() {
+            Ok(p) if p >= 1024 => p,
+            _ => {
+                self.set_toast("控制 API 端口必须是 1024~65535 之间的数字", true);
+                cx.notify();
+                return;
+            }
+        };
+        if mixed_port == controller_port {
+            self.set_toast("混合代理端口和控制 API 端口不能相同", true);
+            cx.notify();
+            return;
+        }
+
+        self.settings.mixed_port = mixed_port;
+        self.settings.controller_port = controller_port;
+        self.persist();
+
+        // 如果系统代理处于开启状态，同步更新 Windows 注册表端口
+        if self.settings.system_proxy {
+            let _ = set_system_proxy(true, mixed_port, &self.settings.bypass_domains);
+        }
+
+        if self.snapshot.core_running {
+            self.set_toast("端口已保存，请停止并重新启动内核以应用新端口", false);
+        } else {
+            self.set_toast(
+                format!("端口已保存（代理 {} / 控制 {}）", mixed_port, controller_port),
+                false,
+            );
+        }
+        cx.notify();
     }
 
     fn download_mihomo_core(&mut self, cx: &mut Context<Self>) {
@@ -2124,33 +2203,79 @@ impl FlowProxyApp {
                             ),
                     ),
             )
-            // 端口与数据目录信息
+            // 端口与数据目录信息（支持自定义端口）
             .child(
-                m3_tonal_card(p)
+                m3_card(p)
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(14.))
                     .child(
                         div()
-                            .text_size(px(14.))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(p.on_surface)
-                            .child("网络与配置目录"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.on_surface)
+                                    .child("代理端口与控制端口"),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-save-ports",
+                                    "保存端口",
+                                    Some(IconName::Check),
+                                    M3ButtonStyle::Filled,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_port_settings(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("混合代理端口 (mixed-port，如 7897 / 17897)"),
+                                    )
+                                    .child(Input::new(&self.mixed_port_input)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("控制 API 端口 (controller-port，如 9097 / 19097)"),
+                                    )
+                                    .child(Input::new(&self.controller_port_input)),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(p.on_surface_variant)
                             .child(format!(
-                                "混合代理端口：{}  ·  控制 API 端口：{}",
-                                self.settings.mixed_port, self.settings.controller_port
+                                "数据目录：{}  ·  内核日志：{}",
+                                app_data_dir().display(),
+                                MihomoManager::core_log_path().display()
                             )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(p.on_surface_variant)
-                            .child(format!("数据目录：{}", app_data_dir().display())),
                     ),
             )
     }

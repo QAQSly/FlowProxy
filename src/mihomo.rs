@@ -3,6 +3,8 @@ use crate::model::{AppSettings, ProxyGroup, ProxyMode, ProxyNode, RuntimeSnapsho
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -144,13 +146,41 @@ impl MihomoManager {
         Ok((target_path, tag))
     }
 
+    pub fn core_log_path() -> PathBuf {
+        app_data_dir().join("core.log")
+    }
+
+    pub fn read_last_log_line() -> Option<String> {
+        let content = std::fs::read_to_string(Self::core_log_path()).ok()?;
+        content
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|s| s.to_string())
+    }
+
+    fn ensure_port_free(port: u16, label: &str) -> Result<()> {
+        TcpListener::bind(("127.0.0.1", port)).map_err(|_| {
+            anyhow!(
+                "{} ({}) 已被其他程序占用（如 FlClash），请在「设置」中更换端口或关闭冲突软件",
+                label,
+                port
+            )
+        })?;
+        Ok(())
+    }
+
     /// 启动 mihomo 内核
     pub fn start(&self, settings: &AppSettings) -> Result<()> {
         self.stop();
 
+        Self::ensure_port_free(settings.mixed_port, "混合代理端口")?;
+        Self::ensure_port_free(settings.controller_port, "控制 API 端口")?;
+
         let bin = Self::resolve_binary(settings).ok_or_else(|| {
             anyhow!(
-                "未找到 mihomo.exe 内核。请将 mihomo.exe 放到 {} 或在「设置」中指定路径",
+                "未找到 mihomo.exe 内核。请将 mihomo.exe 放到 {} 或在「设置」中一键下载",
                 app_data_dir().join("core").display()
             )
         })?;
@@ -158,13 +188,27 @@ impl MihomoManager {
         let config_path = generate_runtime_config(settings)?;
         let work_dir = app_data_dir();
 
+        let log_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(Self::core_log_path())
+            .ok();
+
+        let stdout = log_file
+            .as_ref()
+            .and_then(|f| f.try_clone().ok())
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
+        let stderr = log_file.map(Stdio::from).unwrap_or_else(Stdio::null);
+
         let mut cmd = Command::new(&bin);
         cmd.arg("-d")
             .arg(&work_dir)
             .arg("-f")
             .arg(&config_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(stdout)
+            .stderr(stderr);
 
         #[cfg(windows)]
         {
