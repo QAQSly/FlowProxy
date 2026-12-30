@@ -1,5 +1,7 @@
 package com.qaqsly.flowproxy.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
@@ -224,6 +226,12 @@ fun FlowProxyApp(
                                     snackbarMsg = "常用网站检测完成：$okCount/${updated.size} 可访问"
                                 }
                             }
+                        },
+                        onCopyDiagnosticLog = {
+                            val text = MihomoCore.readDiagnosticLog(context, store)
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("FlowProxyLog", text))
+                            snackbarMsg = "完整诊断日志已复制到剪贴板"
                         }
                     )
 
@@ -349,6 +357,12 @@ fun FlowProxyApp(
                         updateInfo = updateInfo,
                         updating = updating,
                         onUpdate = { updateSettings(it) },
+                        onCopyLog = {
+                            val text = MihomoCore.readDiagnosticLog(context, store)
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("FlowProxyLog", text))
+                            snackbarMsg = "完整诊断日志已复制到剪贴板"
+                        },
                         onCheckUpdate = {
                             scope.launch(Dispatchers.IO) {
                                 try {
@@ -398,7 +412,8 @@ private fun DashboardScreen(
     sites: List<SiteStatus>,
     onToggleVpn: () -> Unit,
     onSelectMode: (ProxyMode) -> Unit,
-    onCheckSites: () -> Unit
+    onCheckSites: () -> Unit,
+    onCopyDiagnosticLog: () -> Unit
 ) {
     val activeName = settings.profiles.firstOrNull { it.id == settings.activeProfileId }?.name
         ?: "未导入订阅（请先前往「订阅」页）"
@@ -444,10 +459,12 @@ private fun DashboardScreen(
                             Text(
                                 text = "状态提示：${FlowVpnService.lastError}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.error,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                                color = MaterialTheme.colorScheme.error
                             )
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedButton(onClick = onCopyDiagnosticLog) {
+                                Text("复制完整诊断日志")
+                            }
                         }
                     }
                     Spacer(Modifier.width(12.dp))
@@ -868,6 +885,7 @@ private fun SettingsScreen(
     updateInfo: AndroidUpdateInfo?,
     updating: Boolean,
     onUpdate: (AppSettings) -> Unit,
+    onCopyLog: () -> Unit,
     onCheckUpdate: () -> Unit,
     onDownloadUpdate: (String) -> Unit
 ) {
@@ -916,6 +934,9 @@ private fun SettingsScreen(
                                 }
                             }
                         }
+                    }
+                    OutlinedButton(onClick = onCopyLog, modifier = Modifier.fillMaxWidth()) {
+                        Text("一键复制完整内核诊断日志")
                     }
                 }
             }

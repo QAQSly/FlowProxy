@@ -62,6 +62,31 @@ object MihomoCore {
         }
     }
 
+    fun readDiagnosticLog(context: Context, store: ConfigStore): String {
+        val sb = StringBuilder()
+        sb.appendLine("=== FlowProxy Android Diagnostic (v${AppUpdater.CURRENT_VERSION}) ===")
+        sb.appendLine("ABI: ${android.os.Build.SUPPORTED_ABIS.joinToString()}")
+        sb.appendLine("SDK: ${android.os.Build.VERSION.SDK_INT}")
+        val bin = coreBinary(context)
+        sb.appendLine("libmihomo.so: exists=${bin.exists()}, canExec=${bin.canExecute()}, size=${if (bin.exists()) bin.length() else 0}")
+        val mmdb = File(store.coreWorkDir, "country.mmdb")
+        sb.appendLine("country.mmdb: exists=${mmdb.exists()}, size=${if (mmdb.exists()) mmdb.length() else 0}")
+        sb.appendLine("vpnRunning=${FlowVpnService.isRunning}, processAlive=${isProcessAlive()}")
+        sb.appendLine("lastError=${FlowVpnService.lastError ?: "none"}")
+        sb.appendLine("--- core.log (last 60 lines) ---")
+        val logFile = File(store.coreWorkDir, "core.log")
+        if (logFile.exists()) {
+            try {
+                logFile.readLines().takeLast(60).forEach { sb.appendLine(it) }
+            } catch (e: Exception) {
+                sb.appendLine("read core.log error: ${e.message}")
+            }
+        } else {
+            sb.appendLine("(core.log does not exist)")
+        }
+        return sb.toString()
+    }
+
     fun start(context: Context, store: ConfigStore, settings: AppSettings) {
         stop()
         ensureBundledGeoData(context, store)
