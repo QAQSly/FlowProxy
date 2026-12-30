@@ -1,5 +1,8 @@
 use crate::config::{app_data_dir, generate_runtime_config};
-use crate::model::{AppSettings, ProxyGroup, ProxyMode, ProxyNode, RuntimeSnapshot};
+use crate::model::{
+    AppSettings, ConnectionItem, ConnectionsSnapshot, ProxyGroup, ProxyMode, ProxyNode,
+    RuntimeSnapshot,
+};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -463,6 +466,171 @@ impl MihomoManager {
             down_bytes_per_sec: 0,
             last_error: None,
         }
+    }
+
+    /// 拉取当前所有活跃连接与总流量统计（抓包/请求概览）
+    pub fn fetch_connections(controller_port: u16) -> Result<ConnectionsSnapshot> {
+        let url = format!("http://127.0.0.1:{}/connections", controller_port);
+        let client = Self::local_api_client(2)?;
+        let resp = client.get(&url).send()?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("获取连接列表失败: {}", resp.status()));
+        }
+        let json: Value = resp.json()?;
+
+        let upload_total = json
+            .get("uploadTotal")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let download_total = json
+            .get("downloadTotal")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        let mut connections = Vec::new();
+        if let Some(arr) = json.get("connections").and_then(|v| v.as_array()) {
+            for item in arr {
+                let id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let meta = item.get("metadata");
+                let host_raw = meta
+                    .and_then(|m| m.get("host"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let dst_ip = meta
+                    .and_then(|m| m.get("destinationIP"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let dst_port = meta
+                    .and_then(|m| m.get("destinationPort"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let base_host = if !host_raw.is_empty() {
+                    host_raw
+                } else {
+                    dst_ip
+                };
+                let host = if dst_port.is_empty() {
+                    base_host.to_string()
+                } else {
+                    format!("{}:{}", base_host, dst_port)
+                };
+
+                let network = meta
+                    .and_then(|m| m.get("network"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tcp")
+                    .to_uppercase();
+                let inbound_type = meta
+                    .and_then(|m| m.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Unknown")
+                    .to_string();
+                let src_ip = meta
+                    .and_then(|m| m.get("sourceIP"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let src_port = meta
+                    .and_then(|m| m.get("sourcePort"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let source_addr = if src_port.is_empty() {
+                    src_ip.to_string()
+                } else {
+                    format!("{}:{}", src_ip, src_port)
+                };
+                let process = meta
+                    .and_then(|m| m.get("process"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let process_path = meta
+                    .and_then(|m| m.get("processPath"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let rule = item
+                    .get("rule")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let rule_payload = item
+                    .get("rulePayload")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let start_time = item
+                    .get("start")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let chains = item
+                    .get("chains")
+                    .and_then(|v| v.as_array())
+                    .map(|c| {
+                        c.iter()
+                            .rev()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let upload = item.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
+                let download = item.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
+
+                connections.push(ConnectionItem {
+                    id,
+                    host,
+                    network,
+                    inbound_type,
+                    source_addr,
+                    destination_ip: dst_ip.to_string(),
+                    destination_port: dst_port.to_string(),
+                    process,
+                    process_path,
+                    rule,
+                    rule_payload,
+                    chains,
+                    start_time,
+                    upload,
+                    download,
+                });
+            }
+        }
+
+        // 最新/流量最大的优先显示
+        connections.reverse();
+
+        Ok(ConnectionsSnapshot {
+            upload_total,
+            download_total,
+            connections,
+        })
+    }
+
+    /// 断开单条活跃连接
+    pub fn close_connection(controller_port: u16, id: &str) -> Result<()> {
+        let encoded = urlencoding::encode(id);
+        let url = format!("http://127.0.0.1:{}/connections/{}", controller_port, encoded);
+        let client = Self::local_api_client(3)?;
+        let resp = client.delete(&url).send()?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("断开单条连接失败: {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// 断开当前所有活跃连接
+    pub fn close_all_connections(controller_port: u16) -> Result<()> {
+        let url = format!("http://127.0.0.1:{}/connections", controller_port);
+        let client = Self::local_api_client(3)?;
+        let resp = client.delete(&url).send()?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("断开连接失败: {}", resp.status()));
+        }
+        Ok(())
     }
 }
 

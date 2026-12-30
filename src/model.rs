@@ -250,6 +250,48 @@ pub struct RuntimeSnapshot {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionItem {
+    pub id: String,
+    pub host: String,
+    pub network: String,
+    pub inbound_type: String,
+    pub source_addr: String,
+    pub destination_ip: String,
+    pub destination_port: String,
+    pub process: String,
+    pub process_path: String,
+    pub rule: String,
+    pub rule_payload: String,
+    pub chains: Vec<String>,
+    pub start_time: String,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionsSnapshot {
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub connections: Vec<ConnectionItem>,
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
