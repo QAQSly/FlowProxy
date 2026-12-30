@@ -141,7 +141,13 @@ pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
         _ => Mapping::new(),
     };
 
-    // 1. 注入基础运行参数
+    // 1. 清理原订阅可能自带的旧端口与 secret，避免与 FlClash 抢 7890/7891 或导致控制 API 401
+    for key in ["port", "socks-port", "redir-port", "tproxy-port"] {
+        root.remove(&Value::String(key.into()));
+    }
+    root.insert(Value::String("secret".into()), Value::String(String::new()));
+
+    // 2. 注入基础运行参数
     root.insert(
         Value::String("mixed-port".into()),
         Value::Number((settings.mixed_port as u64).into()),

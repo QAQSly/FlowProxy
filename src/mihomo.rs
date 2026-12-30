@@ -271,6 +271,14 @@ impl MihomoManager {
         false
     }
 
+    /// 创建访问本机 127.0.0.1 控制端口专用的 HTTP 客户端（必须禁用系统代理！）
+    fn local_api_client(timeout_secs: u64) -> Result<reqwest::blocking::Client> {
+        Ok(reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(timeout_secs))
+            .build()?)
+    }
+
     /// 重新生成 runtime_config.yaml 并热重载 mihomo（无需重启进程）
     pub fn reload_config(&self, settings: &AppSettings) -> Result<()> {
         let config_path = generate_runtime_config(settings)?;
@@ -278,9 +286,7 @@ impl MihomoManager {
             "http://127.0.0.1:{}/configs?force=true",
             settings.controller_port
         );
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()?;
+        let client = Self::local_api_client(5)?;
 
         let body = serde_json::json!({
             "path": config_path.to_string_lossy().to_string()
@@ -296,9 +302,7 @@ impl MihomoManager {
     /// 切换运行模式 (rule / global / direct)
     pub fn set_mode(controller_port: u16, mode: ProxyMode) -> Result<()> {
         let url = format!("http://127.0.0.1:{}/configs", controller_port);
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()?;
+        let client = Self::local_api_client(3)?;
         let body = serde_json::json!({ "mode": mode.as_mihomo_str() });
         let resp = client.patch(&url).json(&body).send()?;
         if !resp.status().is_success() {
@@ -314,9 +318,7 @@ impl MihomoManager {
             "http://127.0.0.1:{}/proxies/{}",
             controller_port, encoded_group
         );
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()?;
+        let client = Self::local_api_client(3)?;
         let body = serde_json::json!({ "name": proxy_name });
         let resp = client.put(&url).json(&body).send()?;
         if !resp.status().is_success() {
@@ -332,9 +334,7 @@ impl MihomoManager {
             "http://127.0.0.1:{}/proxies/{}/delay?timeout=5000&url=http://www.gstatic.com/generate_204",
             controller_port, encoded
         );
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(6))
-            .build()?;
+        let client = Self::local_api_client(6)?;
         let resp = client.get(&url).send()?;
         if !resp.status().is_success() {
             return Err(anyhow!("测速超时或失败"));
@@ -349,10 +349,7 @@ impl MihomoManager {
 
     /// 拉取当前内核状态、版本、所有代理组和节点信息
     pub fn fetch_snapshot(controller_port: u16) -> RuntimeSnapshot {
-        let client = match reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-        {
+        let client = match Self::local_api_client(2) {
             Ok(c) => c,
             Err(e) => {
                 return RuntimeSnapshot {
@@ -432,7 +429,12 @@ impl MihomoManager {
             }
         }
 
-        groups.sort_by(|a, b| a.name.cmp(&b.name));
+        // 优先将可手动选择的 Selector 代理组排在前面，方便打开节点页直接选节点
+        groups.sort_by(|a, b| {
+            let a_sel = a.group_type.eq_ignore_ascii_case("Selector");
+            let b_sel = b.group_type.eq_ignore_ascii_case("Selector");
+            b_sel.cmp(&a_sel).then_with(|| a.name.cmp(&b.name))
+        });
 
         RuntimeSnapshot {
             core_running: true,
@@ -449,5 +451,46 @@ impl MihomoManager {
 impl Drop for MihomoManager {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::load_settings;
+
+    #[test]
+    #[ignore]
+    fn e2e_local_mihomo_fetch_proxies() {
+        let mut settings = load_settings();
+        // 使用临时端口避免打扰用户正在运行的端口
+        settings.mixed_port = 27899;
+        settings.controller_port = 29099;
+
+        let mgr = MihomoManager::new();
+        mgr.start(&settings).expect("mihomo start failed");
+
+        let mut snap = RuntimeSnapshot::default();
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(200));
+            snap = MihomoManager::fetch_snapshot(settings.controller_port);
+            if snap.core_running {
+                break;
+            }
+        }
+        mgr.stop();
+
+        println!(
+            "E2E RESULT: core_running={}, version={}, groups={}, nodes={}",
+            snap.core_running,
+            snap.core_version,
+            snap.groups.len(),
+            snap.nodes.len()
+        );
+        for g in &snap.groups {
+            println!("  Group [{}] ({}) -> now='{}', count={}", g.name, g.group_type, g.now, g.all.len());
+        }
+        assert!(snap.core_running, "mihomo failed to respond on controller port");
+        assert!(!snap.groups.is_empty(), "expected non-empty proxy groups");
     }
 }

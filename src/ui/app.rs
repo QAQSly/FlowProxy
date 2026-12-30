@@ -39,6 +39,7 @@ pub struct FlowProxyApp {
     running_processes: Vec<RunningProcess>,
     show_process_picker: bool,
     is_admin: bool,
+    resolved_core: Option<std::path::PathBuf>,
     status_toast: Option<(String, bool)>, // (message, is_error)
     busy_text: Option<String>,
 
@@ -82,6 +83,8 @@ impl FlowProxyApp {
             s
         });
 
+        let resolved_core = MihomoManager::resolve_binary(&settings);
+
         let mut app = Self {
             page: NavPage::Dashboard,
             settings,
@@ -91,6 +94,7 @@ impl FlowProxyApp {
             running_processes: Vec::new(),
             show_process_picker: false,
             is_admin,
+            resolved_core,
             status_toast: None,
             busy_text: None,
             sub_name_input,
@@ -131,10 +135,11 @@ impl FlowProxyApp {
 
     fn refresh_snapshot_async(&mut self, cx: &mut Context<Self>) {
         let port = self.settings.controller_port;
+        let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let snap = std::thread::spawn(move || MihomoManager::fetch_snapshot(port))
-                .join()
-                .unwrap_or_default();
+            let snap = bg
+                .spawn(async move { MihomoManager::fetch_snapshot(port) })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 if app.selected_group.is_none() {
                     app.selected_group = snap.groups.first().map(|g| g.name.clone());
@@ -165,31 +170,33 @@ impl FlowProxyApp {
         } else {
             let settings = self.settings.clone();
             let mihomo = self.mihomo.clone();
+            let bg = cx.background_executor().clone();
             self.busy_text = Some("正在启动 mihomo 内核...".to_string());
             cx.notify();
 
             cx.spawn(async move |this, cx| {
-                let res = std::thread::spawn(move || {
-                    mihomo.start(&settings)?;
-                    // 最多等待 15 秒（首次启动 mihomo 可能需要下载 country.mmdb），每 400ms 轮询一次
-                    for _ in 0..38 {
-                        std::thread::sleep(std::time::Duration::from_millis(400));
-                        let snap = MihomoManager::fetch_snapshot(settings.controller_port);
-                        if snap.core_running {
-                            return Ok::<RuntimeSnapshot, anyhow::Error>(snap);
+                let res = bg
+                    .spawn(async move {
+                        mihomo.start(&settings)?;
+                        // 最多等待 15 秒（首次启动 mihomo 可能需要下载 country.mmdb），每 300ms 轮询一次
+                        for _ in 0..50 {
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            let snap = MihomoManager::fetch_snapshot(settings.controller_port);
+                            if snap.core_running {
+                                return Ok::<RuntimeSnapshot, anyhow::Error>(snap);
+                            }
+                            if !mihomo.is_child_running() {
+                                let detail = MihomoManager::read_last_log_line()
+                                    .unwrap_or_else(|| "内核进程已提前退出".to_string());
+                                return Err(anyhow::anyhow!("内核启动失败: {}", detail));
+                            }
                         }
-                        if !mihomo.is_child_running() {
-                            let detail = MihomoManager::read_last_log_line()
-                                .unwrap_or_else(|| "内核进程已提前退出".to_string());
-                            return Err(anyhow::anyhow!("内核启动失败: {}", detail));
-                        }
-                    }
-                    let detail = MihomoManager::read_last_log_line()
-                        .unwrap_or_else(|| "控制端口响应超时（可能仍在下载 GeoIP 数据）".to_string());
-                    Err(anyhow::anyhow!("等待超时: {}", detail))
-                })
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("启动线程异常")));
+                        let detail = MihomoManager::read_last_log_line().unwrap_or_else(|| {
+                            "控制端口响应超时（可能仍在下载 GeoIP 数据）".to_string()
+                        });
+                        Err(anyhow::anyhow!("等待超时: {}", detail))
+                    })
+                    .await;
 
                 let _ = this.update(cx, |app, cx| {
                     app.busy_text = None;
@@ -224,20 +231,23 @@ impl FlowProxyApp {
         let settings = self.settings.clone();
         let mihomo = self.mihomo.clone();
         let running = self.snapshot.core_running;
+        let bg = cx.background_executor().clone();
 
         cx.spawn(async move |this, cx| {
-            let res = std::thread::spawn(move || {
-                if running {
-                    mihomo.reload_config(&settings)?;
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    Ok(Some(MihomoManager::fetch_snapshot(settings.controller_port)))
-                } else {
-                    generate_runtime_config(&settings)?;
-                    Ok(None)
-                }
-            })
-            .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("热重载线程异常")));
+            let res = bg
+                .spawn(async move {
+                    if running {
+                        mihomo.reload_config(&settings)?;
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        Ok::<Option<RuntimeSnapshot>, anyhow::Error>(Some(
+                            MihomoManager::fetch_snapshot(settings.controller_port),
+                        ))
+                    } else {
+                        generate_runtime_config(&settings)?;
+                        Ok(None)
+                    }
+                })
+                .await;
 
             let _ = this.update(cx, |app, cx| {
                 match res {
@@ -308,10 +318,11 @@ impl FlowProxyApp {
         let running = self.snapshot.core_running;
 
         if running {
+            let bg = cx.background_executor().clone();
             cx.spawn(async move |this, cx| {
-                let res = std::thread::spawn(move || MihomoManager::set_mode(port, mode))
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("切换模式线程异常")));
+                let res = bg
+                    .spawn(async move { MihomoManager::set_mode(port, mode) })
+                    .await;
                 let _ = this.update(cx, |app, cx| {
                     match res {
                         Ok(()) => app.set_toast(format!("已切换至{}", mode.label()), false),
@@ -329,13 +340,14 @@ impl FlowProxyApp {
 
     fn select_node(&mut self, group: String, node: String, cx: &mut Context<Self>) {
         let port = self.settings.controller_port;
+        let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let res = std::thread::spawn(move || {
-                MihomoManager::select_proxy(port, &group, &node)?;
-                Ok::<RuntimeSnapshot, anyhow::Error>(MihomoManager::fetch_snapshot(port))
-            })
-            .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("切换节点线程异常")));
+            let res = bg
+                .spawn(async move {
+                    MihomoManager::select_proxy(port, &group, &node)?;
+                    Ok::<RuntimeSnapshot, anyhow::Error>(MihomoManager::fetch_snapshot(port))
+                })
+                .await;
 
             let _ = this.update(cx, |app, cx| {
                 match res {
@@ -368,26 +380,27 @@ impl FlowProxyApp {
         self.busy_text = Some(format!("正在测速 ({} 个节点)...", node_names.len()));
         cx.notify();
 
+        let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let snap = std::thread::spawn(move || {
-                // 并发测速（最多 8 个线程）
-                let chunks = node_names.chunks(8);
-                for chunk in chunks {
-                    let mut handles = Vec::new();
-                    for name in chunk {
-                        let n = name.clone();
-                        handles.push(std::thread::spawn(move || {
-                            let _ = MihomoManager::test_node_delay(port, &n);
-                        }));
+            let snap = bg
+                .spawn(async move {
+                    // 并发测速（最多 8 个线程）
+                    let chunks = node_names.chunks(8);
+                    for chunk in chunks {
+                        let mut handles = Vec::new();
+                        for name in chunk {
+                            let n = name.clone();
+                            handles.push(std::thread::spawn(move || {
+                                let _ = MihomoManager::test_node_delay(port, &n);
+                            }));
+                        }
+                        for h in handles {
+                            let _ = h.join();
+                        }
                     }
-                    for h in handles {
-                        let _ = h.join();
-                    }
-                }
-                MihomoManager::fetch_snapshot(port)
-            })
-            .join()
-            .unwrap_or_default();
+                    MihomoManager::fetch_snapshot(port)
+                })
+                .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.busy_text = None;
@@ -415,10 +428,11 @@ impl FlowProxyApp {
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
 
+        let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let res = std::thread::spawn(move || download_subscription(&name, &url))
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("下载订阅线程异常")));
+            let res = bg
+                .spawn(async move { download_subscription(&name, &url) })
+                .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.busy_text = None;
@@ -476,10 +490,9 @@ impl FlowProxyApp {
         self.busy_text = Some("正在扫描运行中的应用程序...".to_string());
         cx.notify();
 
+        let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let procs = std::thread::spawn(list_running_processes)
-                .join()
-                .unwrap_or_default();
+            let procs = bg.spawn(async move { list_running_processes() }).await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_text = None;
                 app.running_processes = procs;
@@ -490,11 +503,9 @@ impl FlowProxyApp {
     }
 
     fn pick_exe_and_add(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let picked = std::thread::spawn(pick_executable_file)
-                .join()
-                .ok()
-                .flatten();
+            let picked = bg.spawn(async move { pick_executable_file() }).await;
             if let Some(path) = picked {
                 let name = path
                     .file_name()
@@ -516,8 +527,9 @@ impl FlowProxyApp {
     }
 
     fn pick_dir_and_add(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let picked = std::thread::spawn(pick_directory).join().ok().flatten();
+            let picked = bg.spawn(async move { pick_directory() }).await;
             if let Some(path) = picked {
                 let name = path
                     .file_name()
@@ -539,12 +551,14 @@ impl FlowProxyApp {
     }
 
     fn pick_mihomo_path(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let picked = std::thread::spawn(pick_mihomo_binary).join().ok().flatten();
+            let picked = bg.spawn(async move { pick_mihomo_binary() }).await;
             if let Some(path) = picked {
                 let path_str = path.to_string_lossy().to_string();
                 let _ = this.update(cx, |app, cx| {
                     app.settings.mihomo_path = path_str;
+                    app.resolved_core = MihomoManager::resolve_binary(&app.settings);
                     app.persist();
                     app.set_toast("已更新 mihomo 内核路径", false);
                     cx.notify();
@@ -609,16 +623,18 @@ impl FlowProxyApp {
         self.busy_text = Some("正在从 GitHub 下载最新 mihomo 内核...".to_string());
         cx.notify();
 
+        let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let res = std::thread::spawn(MihomoManager::download_latest_core)
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("下载内核线程异常")));
+            let res = bg
+                .spawn(async move { MihomoManager::download_latest_core() })
+                .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.busy_text = None;
                 match res {
                     Ok((path, tag)) => {
                         app.settings.mihomo_path = path.to_string_lossy().to_string();
+                        app.resolved_core = MihomoManager::resolve_binary(&app.settings);
                         app.persist();
                         app.set_toast(format!("mihomo {} 下载并安装成功", tag), false);
                     }
@@ -817,7 +833,7 @@ impl FlowProxyApp {
             .filter(|r| r.enabled)
             .collect();
 
-        let core_found = MihomoManager::resolve_binary(&self.settings).is_some();
+        let core_found = self.resolved_core.is_some();
 
         div()
             .flex()
@@ -1952,14 +1968,13 @@ impl FlowProxyApp {
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let pr = prof_refresh.clone();
+                                            let bg = cx.background_executor().clone();
                                             this.busy_text = Some(format!("正在更新 {}...", pr.name));
                                             cx.notify();
                                             cx.spawn(async move |this, cx| {
-                                                let res = std::thread::spawn(move || {
-                                                    refresh_subscription(&pr)
-                                                })
-                                                .join()
-                                                .unwrap_or_else(|_| Err(anyhow::anyhow!("更新线程异常")));
+                                                let res = bg
+                                                    .spawn(async move { refresh_subscription(&pr) })
+                                                    .await;
                                                 let _ = this.update(cx, |app, cx| {
                                                     app.busy_text = None;
                                                     match res {
@@ -2017,7 +2032,7 @@ impl FlowProxyApp {
     }
 
     fn render_settings(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let resolved_core = MihomoManager::resolve_binary(&self.settings);
+        let resolved_core = self.resolved_core.as_ref();
 
         div()
             .flex()
