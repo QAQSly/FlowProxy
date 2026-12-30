@@ -224,14 +224,15 @@ class ConfigStore(private val context: Context) {
             """.trimIndent()
         }).removePrefix("\uFEFF")
 
-        // 过滤掉顶层的旧端口、secret、external-controller 与 mode 字段，随后由我们在顶部统一覆盖
+        // 过滤掉顶层可能与 header 重复或冲突的旧字段，随后由我们在顶部统一覆盖
         val dropPrefixes = listOf(
             "port:", "socks-port:", "redir-port:", "tproxy-port:",
-            "mixed-port:", "external-controller:", "secret:", "mode:"
+            "mixed-port:", "allow-lan:", "bind-address:", "mode:",
+            "log-level:", "external-controller:", "secret:", "ipv6:"
         )
         val cleanedLines = raw.lines().filterNot { line ->
             val trimmed = line.trimStart()
-            line == trimmed && dropPrefixes.any { trimmed.startsWith(it) }
+            line == trimmed && dropPrefixes.any { trimmed.startsWith(it, ignoreCase = true) }
         }.toMutableList()
 
         // 将域名排除规则插入到 `rules:` 下方顶部
