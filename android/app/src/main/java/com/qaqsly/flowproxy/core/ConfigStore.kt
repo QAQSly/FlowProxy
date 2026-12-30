@@ -1,0 +1,251 @@
+package com.qaqsly.flowproxy.core
+
+import android.content.Context
+import com.qaqsly.flowproxy.model.AppSettings
+import com.qaqsly.flowproxy.model.ProfileItem
+import com.qaqsly.flowproxy.model.ProxyMode
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+class ConfigStore(private val context: Context) {
+    private val dataDir: File = File(context.filesDir, "flowproxy").apply { mkdirs() }
+    private val profilesDir: File = File(dataDir, "profiles").apply { mkdirs() }
+    private val settingsFile: File = File(dataDir, "settings.json")
+    val runtimeConfigFile: File = File(dataDir, "runtime_config.yaml")
+    val coreWorkDir: File = dataDir
+
+    fun loadSettings(): AppSettings {
+        if (!settingsFile.exists()) return AppSettings()
+        return try {
+            val j = JSONObject(settingsFile.readText())
+            val profiles = mutableListOf<ProfileItem>()
+            val pArr = j.optJSONArray("profiles") ?: JSONArray()
+            for (i in 0 until pArr.length()) {
+                val o = pArr.getJSONObject(i)
+                profiles.add(
+                    ProfileItem(
+                        id = o.getString("id"),
+                        name = o.getString("name"),
+                        url = o.getString("url"),
+                        filePath = o.getString("filePath"),
+                        updatedAt = o.optString("updatedAt", ""),
+                        usedBytes = if (o.has("usedBytes") && !o.isNull("usedBytes")) o.getLong("usedBytes") else null,
+                        totalBytes = if (o.has("totalBytes") && !o.isNull("totalBytes")) o.getLong("totalBytes") else null,
+                        expireTimestamp = if (o.has("expireTimestamp") && !o.isNull("expireTimestamp")) o.getLong("expireTimestamp") else null
+                    )
+                )
+            }
+            val pkgs = mutableSetOf<String>()
+            val pkgArr = j.optJSONArray("excludedPackages") ?: JSONArray()
+            for (i in 0 until pkgArr.length()) pkgs.add(pkgArr.getString(i))
+
+            val doms = mutableListOf<String>()
+            val domArr = j.optJSONArray("excludedDomains") ?: JSONArray()
+            for (i in 0 until domArr.length()) doms.add(domArr.getString(i))
+
+            val modeStr = j.optString("proxyMode", "rule")
+            val mode = ProxyMode.entries.firstOrNull { it.mihomoValue == modeStr } ?: ProxyMode.RULE
+
+            AppSettings(
+                darkMode = j.optBoolean("darkMode", false),
+                dynamicColor = j.optBoolean("dynamicColor", true),
+                mixedPort = j.optInt("mixedPort", 7897),
+                controllerPort = j.optInt("controllerPort", 9097),
+                proxyMode = mode,
+                userAgent = j.optString("userAgent", ""),
+                verifyTls = j.optBoolean("verifyTls", true),
+                activeProfileId = j.optString("activeProfileId", "").ifEmpty { null },
+                excludedPackages = pkgs,
+                excludedDomains = if (doms.isEmpty()) listOf("local") else doms,
+                profiles = profiles
+            )
+        } catch (_: Exception) {
+            AppSettings()
+        }
+    }
+
+    fun saveSettings(s: AppSettings) {
+        val j = JSONObject().apply {
+            put("darkMode", s.darkMode)
+            put("dynamicColor", s.dynamicColor)
+            put("mixedPort", s.mixedPort)
+            put("controllerPort", s.controllerPort)
+            put("proxyMode", s.proxyMode.mihomoValue)
+            put("userAgent", s.userAgent)
+            put("verifyTls", s.verifyTls)
+            put("activeProfileId", s.activeProfileId ?: "")
+            put("excludedPackages", JSONArray(s.excludedPackages.toList()))
+            put("excludedDomains", JSONArray(s.excludedDomains))
+            val pArr = JSONArray()
+            for (p in s.profiles) {
+                pArr.put(JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("url", p.url)
+                    put("filePath", p.filePath)
+                    put("updatedAt", p.updatedAt)
+                    if (p.usedBytes != null) put("usedBytes", p.usedBytes)
+                    if (p.totalBytes != null) put("totalBytes", p.totalBytes)
+                    if (p.expireTimestamp != null) put("expireTimestamp", p.expireTimestamp)
+                })
+            }
+            put("profiles", pArr)
+        }
+        settingsFile.writeText(j.toString(2))
+    }
+
+    private fun buildSubClient(verifyTls: Boolean): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+        if (!verifyTls) {
+            val trustAll = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val sc = SSLContext.getInstance("TLS")
+            sc.init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
+            builder.sslSocketFactory(sc.socketFactory, trustAll)
+            builder.hostnameVerifier { _, _ -> true }
+        }
+        return builder.build()
+    }
+
+    private fun parseUserInfo(hdr: String?): Triple<Long?, Long?, Long?> {
+        if (hdr.isNullOrBlank()) return Triple(null, null, null)
+        var up = 0L
+        var down = 0L
+        var hasUsage = false
+        var total: Long? = null
+        var expire: Long? = null
+        hdr.split(";").forEach { part ->
+            val kv = part.trim().split("=", limit = 2)
+            if (kv.size == 2) {
+                val k = kv[0].trim().lowercase()
+                val v = kv[1].trim().toLongOrNull()
+                if (v != null) {
+                    when (k) {
+                        "upload" -> { up = v; hasUsage = true }
+                        "download" -> { down = v; hasUsage = true }
+                        "total" -> total = v
+                        "expire" -> if (v > 0) expire = v
+                    }
+                }
+            }
+        }
+        return Triple(if (hasUsage) up + down else null, total, expire)
+    }
+
+    fun downloadSubscription(name: String, url: String, settings: AppSettings): ProfileItem {
+        val cleanUrl = url.trim()
+        require(cleanUrl.isNotEmpty()) { "订阅链接不能为空" }
+        val ua = settings.userAgent.trim().ifEmpty { "clash-verge/v2.0.0 mihomo/1.19" }
+        val req = Request.Builder().url(cleanUrl).header("User-Agent", ua).build()
+        buildSubClient(settings.verifyTls).newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("下载订阅失败: HTTP ${resp.code}")
+            val body = resp.body?.string() ?: throw IllegalStateException("订阅内容为空")
+            val (used, total, expire) = parseUserInfo(resp.header("subscription-userinfo"))
+            val id = UUID.randomUUID().toString()
+            val outFile = File(profilesDir, "$id.yaml")
+            outFile.writeText(body)
+            val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+            return ProfileItem(
+                id = id,
+                name = name.trim().ifEmpty { "订阅 $now" },
+                url = cleanUrl,
+                filePath = outFile.absolutePath,
+                updatedAt = now,
+                usedBytes = used,
+                totalBytes = total,
+                expireTimestamp = expire
+            )
+        }
+    }
+
+    fun refreshSubscription(profile: ProfileItem, settings: AppSettings): ProfileItem {
+        val ua = settings.userAgent.trim().ifEmpty { "clash-verge/v2.0.0 mihomo/1.19" }
+        val req = Request.Builder().url(profile.url).header("User-Agent", ua).build()
+        buildSubClient(settings.verifyTls).newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("更新失败: HTTP ${resp.code}")
+            val body = resp.body?.string() ?: throw IllegalStateException("订阅内容为空")
+            val (used, total, expire) = parseUserInfo(resp.header("subscription-userinfo"))
+            File(profile.filePath).writeText(body)
+            val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+            return profile.copy(
+                updatedAt = now,
+                usedBytes = used ?: profile.usedBytes,
+                totalBytes = total ?: profile.totalBytes,
+                expireTimestamp = expire ?: profile.expireTimestamp
+            )
+        }
+    }
+
+    /**
+     * 生成可供 mihomo 加载的 runtime_config.yaml：
+     * 清理冲突端口与 secret，注入 mixed-port、external-controller、mode 和域名排除规则。
+     */
+    fun generateRuntimeConfig(settings: AppSettings): File {
+        val active = settings.profiles.firstOrNull { it.id == settings.activeProfileId }
+        val raw = if (active != null && File(active.filePath).exists()) {
+            File(active.filePath).readText()
+        } else {
+            """
+            proxies: []
+            proxy-groups:
+              - name: Proxy
+                type: select
+                proxies:
+                  - DIRECT
+            rules:
+              - MATCH,DIRECT
+            """.trimIndent()
+        }
+
+        // 过滤掉顶层的旧端口、secret、external-controller 与 mode 字段，随后由我们在顶部统一覆盖
+        val dropPrefixes = listOf(
+            "port:", "socks-port:", "redir-port:", "tproxy-port:",
+            "mixed-port:", "external-controller:", "secret:", "mode:"
+        )
+        val cleanedLines = raw.lines().filterNot { line ->
+            val trimmed = line.trimStart()
+            line == trimmed && dropPrefixes.any { trimmed.startsWith(it) }
+        }.toMutableList()
+
+        // 将域名排除规则插入到 `rules:` 下方顶部
+        val domainRuleLines = settings.excludedDomains
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { "  - DOMAIN-SUFFIX,$it,DIRECT" }
+
+        val rulesIdx = cleanedLines.indexOfFirst { it.trim() == "rules:" }
+        if (rulesIdx >= 0 && domainRuleLines.isNotEmpty()) {
+            cleanedLines.addAll(rulesIdx + 1, domainRuleLines)
+        }
+
+        val header = buildString {
+            appendLine("mixed-port: ${settings.mixedPort}")
+            appendLine("allow-lan: false")
+            appendLine("mode: ${settings.proxyMode.mihomoValue}")
+            appendLine("log-level: info")
+            appendLine("external-controller: 127.0.0.1:${settings.controllerPort}")
+            appendLine("secret: \"\"")
+        }
+
+        runtimeConfigFile.writeText(header + cleanedLines.joinToString("\n"))
+        return runtimeConfigFile
+    }
+}

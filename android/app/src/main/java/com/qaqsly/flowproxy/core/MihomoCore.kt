@@ -1,0 +1,200 @@
+package com.qaqsly.flowproxy.core
+
+import android.content.Context
+import com.qaqsly.flowproxy.model.AppSettings
+import com.qaqsly.flowproxy.model.ProxyGroup
+import com.qaqsly.flowproxy.model.ProxyMode
+import com.qaqsly.flowproxy.model.ProxyNode
+import com.qaqsly.flowproxy.model.RuntimeSnapshot
+import com.qaqsly.flowproxy.model.SiteStatus
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+object MihomoCore {
+    @Volatile
+    private var process: Process? = null
+
+    private val localClient: OkHttpClient = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
+
+    private val delayClient: OkHttpClient = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    fun coreBinary(context: Context): File =
+        File(context.applicationInfo.nativeLibraryDir, "libmihomo.so")
+
+    fun start(context: Context, store: ConfigStore, settings: AppSettings) {
+        stop()
+        val bin = coreBinary(context)
+        if (!bin.exists()) {
+            throw IllegalStateException("未找到内置内核 libmihomo.so（请使用正式打包 APK 安装）")
+        }
+        val cfg = store.generateRuntimeConfig(settings)
+        val logFile = File(store.coreWorkDir, "core.log")
+        val pb = ProcessBuilder(
+            bin.absolutePath,
+            "-d", store.coreWorkDir.absolutePath,
+            "-f", cfg.absolutePath
+        ).redirectErrorStream(true).redirectOutput(logFile)
+        process = pb.start()
+    }
+
+    fun stop() {
+        try {
+            process?.destroy()
+        } catch (_: Exception) {
+        } finally {
+            process = null
+        }
+    }
+
+    fun isProcessAlive(): Boolean = process?.isAlive == true
+
+    fun reloadConfig(store: ConfigStore, settings: AppSettings) {
+        val cfg = store.generateRuntimeConfig(settings)
+        val body = JSONObject().put("path", cfg.absolutePath).toString().toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url("http://127.0.0.1:${settings.controllerPort}/configs?force=true")
+            .put(body)
+            .build()
+        localClient.newCall(req).execute().use {}
+    }
+
+    fun setMode(controllerPort: Int, mode: ProxyMode) {
+        val body = JSONObject().put("mode", mode.mihomoValue).toString().toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$controllerPort/configs")
+            .patch(body)
+            .build()
+        localClient.newCall(req).execute().use {}
+    }
+
+    fun selectProxy(controllerPort: Int, group: String, node: String) {
+        val enc = URLEncoder.encode(group, "UTF-8").replace("+", "%20")
+        val body = JSONObject().put("name", node).toString().toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$controllerPort/proxies/$enc")
+            .put(body)
+            .build()
+        localClient.newCall(req).execute().use {}
+    }
+
+    fun testNodeDelay(controllerPort: Int, node: String): Int? {
+        val enc = URLEncoder.encode(node, "UTF-8").replace("+", "%20")
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$controllerPort/proxies/$enc/delay?timeout=5000&url=http://www.gstatic.com/generate_204")
+            .get()
+            .build()
+        return try {
+            delayClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val j = JSONObject(resp.body?.string() ?: return null)
+                j.optInt("delay", 0).takeIf { it > 0 }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun fetchSnapshot(controllerPort: Int): RuntimeSnapshot {
+        val version = try {
+            val req = Request.Builder().url("http://127.0.0.1:$controllerPort/version").get().build()
+            localClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return RuntimeSnapshot(running = false)
+                JSONObject(resp.body?.string() ?: "{}").optString("version", "mihomo")
+            }
+        } catch (_: Exception) {
+            return RuntimeSnapshot(running = false)
+        }
+
+        val groups = mutableListOf<ProxyGroup>()
+        val nodes = mutableMapOf<String, ProxyNode>()
+        try {
+            val req = Request.Builder().url("http://127.0.0.1:$controllerPort/proxies").get().build()
+            localClient.newCall(req).execute().use { resp ->
+                val root = JSONObject(resp.body?.string() ?: "{}")
+                val map = root.optJSONObject("proxies") ?: JSONObject()
+                val keys = map.keys()
+                while (keys.hasNext()) {
+                    val name = keys.next()
+                    val item = map.optJSONObject(name) ?: continue
+                    val type = item.optString("type", "Proxy")
+                    val hist = item.optJSONArray("history")
+                    val delay = if (hist != null && hist.length() > 0) {
+                        hist.getJSONObject(hist.length() - 1).optInt("delay", 0).takeIf { it > 0 }
+                    } else null
+                    nodes[name] = ProxyNode(name, type, delay)
+
+                    val allArr = item.optJSONArray("all")
+                    if (allArr != null && name != "GLOBAL") {
+                        val all = mutableListOf<String>()
+                        for (i in 0 until allArr.length()) all.add(allArr.getString(i))
+                        groups.add(ProxyGroup(name, type, item.optString("now", ""), all))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        groups.sortWith(compareByDescending<ProxyGroup> { it.type.equals("Selector", true) }.thenBy { it.name })
+
+        var activeConns = 0
+        var upTotal = 0L
+        var downTotal = 0L
+        try {
+            val req = Request.Builder().url("http://127.0.0.1:$controllerPort/connections").get().build()
+            localClient.newCall(req).execute().use { resp ->
+                val j = JSONObject(resp.body?.string() ?: "{}")
+                upTotal = j.optLong("uploadTotal", 0L)
+                downTotal = j.optLong("downloadTotal", 0L)
+                activeConns = j.optJSONArray("connections")?.length() ?: 0
+            }
+        } catch (_: Exception) {
+        }
+
+        return RuntimeSnapshot(
+            running = true,
+            version = version,
+            groups = groups,
+            nodes = nodes,
+            activeConnections = activeConns,
+            uploadTotal = upTotal,
+            downloadTotal = downTotal
+        )
+    }
+
+    fun checkSite(proxyPort: Int, useProxy: Boolean, site: SiteStatus): SiteStatus {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+        if (useProxy) {
+            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+        }
+        val start = System.currentTimeMillis()
+        return try {
+            val req = Request.Builder().url(site.url).get().build()
+            builder.build().newCall(req).execute().use { resp ->
+                val ms = (System.currentTimeMillis() - start).toInt()
+                site.copy(ok = resp.code < 500, latencyMs = ms)
+            }
+        } catch (_: Exception) {
+            site.copy(ok = false, latencyMs = null)
+        }
+    }
+}

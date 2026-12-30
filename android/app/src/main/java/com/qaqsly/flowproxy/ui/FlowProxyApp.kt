@@ -1,0 +1,865 @@
+package com.qaqsly.flowproxy.ui
+
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.qaqsly.flowproxy.core.ConfigStore
+import com.qaqsly.flowproxy.core.FlowVpnService
+import com.qaqsly.flowproxy.core.MihomoCore
+import com.qaqsly.flowproxy.model.*
+import com.qaqsly.flowproxy.ui.theme.FlowProxyTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private enum class Tab(val label: String, val icon: ImageVector) {
+    DASHBOARD("仪表盘", Icons.Rounded.Dashboard),
+    PROXIES("节点", Icons.Rounded.Public),
+    RULES("排除", Icons.Rounded.Shield),
+    PROFILES("订阅", Icons.Rounded.Layers),
+    SETTINGS("设置", Icons.Rounded.Settings)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FlowProxyApp(
+    onRequestStartVpn: () -> Unit,
+    onRequestStopVpn: () -> Unit
+) {
+    val context = LocalContext.current
+    val store = remember { ConfigStore(context) }
+    var settings by remember { mutableStateOf(store.loadSettings()) }
+    var snapshot by remember { mutableStateOf(RuntimeSnapshot()) }
+    var currentTab by remember { mutableStateOf(Tab.DASHBOARD) }
+    var selectedGroup by remember { mutableStateOf<String?>(null) }
+    var sites by remember { mutableStateOf(SiteStatus.defaults()) }
+    var installedApps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
+    var appsLoaded by remember { mutableStateOf(false) }
+    var snackbarMsg by remember { mutableStateOf<String?>(null) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    fun updateSettings(next: AppSettings, reloadCore: Boolean = false) {
+        settings = next
+        store.saveSettings(next)
+        if (reloadCore && snapshot.running) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    MihomoCore.reloadConfig(store, next)
+                    val snap = MihomoCore.fetchSnapshot(next.controllerPort)
+                    withContext(Dispatchers.Main) { snapshot = snap }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(snackbarMsg) {
+        snackbarMsg?.let {
+            snackbarHostState.showSnackbar(it)
+            snackbarMsg = null
+        }
+    }
+
+    // 轻量后台轮询核心运行状态
+    LaunchedEffect(settings.controllerPort) {
+        while (true) {
+            val snap = withContext(Dispatchers.IO) {
+                MihomoCore.fetchSnapshot(settings.controllerPort)
+            }
+            snapshot = snap
+            if (selectedGroup == null || snap.groups.none { it.name == selectedGroup }) {
+                selectedGroup = snap.groups.firstOrNull()?.name
+            }
+            delay(2000)
+        }
+    }
+
+    // 首次进入「排除」页时异步扫描手机已安装 App（带图标）
+    LaunchedEffect(currentTab) {
+        if (currentTab == Tab.RULES && !appsLoaded) {
+            installedApps = withContext(Dispatchers.IO) { loadInstalledApps(context) }
+            appsLoaded = true
+        }
+    }
+
+    FlowProxyTheme(darkTheme = settings.darkMode, dynamicColor = settings.dynamicColor) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = currentTab.label,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    actions = {
+                        IconButton(onClick = {
+                            updateSettings(settings.copy(darkMode = !settings.darkMode))
+                        }) {
+                            Icon(
+                                if (settings.darkMode) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                contentDescription = "切换主题"
+                            )
+                        }
+                    }
+                )
+            },
+            bottomBar = {
+                NavigationBar {
+                    Tab.entries.forEach { tab ->
+                        NavigationBarItem(
+                            selected = currentTab == tab,
+                            onClick = { currentTab = tab },
+                            icon = { Icon(tab.icon, contentDescription = tab.label) },
+                            label = { Text(tab.label, maxLines = 1) }
+                        )
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                when (currentTab) {
+                    Tab.DASHBOARD -> DashboardScreen(
+                        settings = settings,
+                        snapshot = snapshot,
+                        vpnRunning = FlowVpnService.isRunning || snapshot.running,
+                        sites = sites,
+                        onToggleVpn = {
+                            if (FlowVpnService.isRunning || snapshot.running) {
+                                onRequestStopVpn()
+                                snackbarMsg = "代理服务已停止"
+                            } else {
+                                onRequestStartVpn()
+                                snackbarMsg = "正在启动代理服务..."
+                            }
+                        },
+                        onSelectMode = { mode ->
+                            updateSettings(settings.copy(proxyMode = mode))
+                            if (snapshot.running) {
+                                scope.launch(Dispatchers.IO) {
+                                    runCatching { MihomoCore.setMode(settings.controllerPort, mode) }
+                                }
+                            }
+                        },
+                        onCheckSites = {
+                            scope.launch(Dispatchers.IO) {
+                                val updated = SiteStatus.defaults().map { s ->
+                                    async { MihomoCore.checkSite(settings.mixedPort, snapshot.running, s) }
+                                }.awaitAll()
+                                withContext(Dispatchers.Main) {
+                                    sites = updated
+                                    val okCount = updated.count { it.ok == true }
+                                    snackbarMsg = "常用网站检测完成：$okCount/${updated.size} 可访问"
+                                }
+                            }
+                        }
+                    )
+
+                    Tab.PROXIES -> ProxiesScreen(
+                        snapshot = snapshot,
+                        selectedGroup = selectedGroup,
+                        onSelectGroup = { selectedGroup = it },
+                        onSelectNode = { group, node ->
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { MihomoCore.selectProxy(settings.controllerPort, group, node) }
+                                val snap = MihomoCore.fetchSnapshot(settings.controllerPort)
+                                withContext(Dispatchers.Main) {
+                                    snapshot = snap
+                                    snackbarMsg = "已切换至 $node"
+                                }
+                            }
+                        },
+                        onTestAll = { group ->
+                            scope.launch(Dispatchers.IO) {
+                                group.all.chunked(6).forEach { chunk ->
+                                    chunk.map { n ->
+                                        async { MihomoCore.testNodeDelay(settings.controllerPort, n) }
+                                    }.awaitAll()
+                                }
+                                val snap = MihomoCore.fetchSnapshot(settings.controllerPort)
+                                withContext(Dispatchers.Main) {
+                                    snapshot = snap
+                                    snackbarMsg = "延迟测速完成"
+                                }
+                            }
+                        }
+                    )
+
+                    Tab.RULES -> RulesScreen(
+                        settings = settings,
+                        apps = installedApps,
+                        appsLoaded = appsLoaded,
+                        onToggleApp = { pkg ->
+                            val next = settings.excludedPackages.toMutableSet()
+                            if (next.contains(pkg)) next.remove(pkg) else next.add(pkg)
+                            updateSettings(settings.copy(excludedPackages = next))
+                            snackbarMsg = if (FlowVpnService.isRunning) {
+                                "已更新应用排除（重启 VPN 后立即生效）"
+                            } else {
+                                "已更新应用排除列表"
+                            }
+                        },
+                        onAddDomain = { dom ->
+                            val clean = dom.trim().lowercase()
+                            if (clean.isNotEmpty() && clean !in settings.excludedDomains) {
+                                updateSettings(
+                                    settings.copy(excludedDomains = listOf(clean) + settings.excludedDomains),
+                                    reloadCore = true
+                                )
+                                snackbarMsg = "已添加域名排除：$clean"
+                            }
+                        },
+                        onRemoveDomain = { dom ->
+                            updateSettings(
+                                settings.copy(excludedDomains = settings.excludedDomains.filterNot { it == dom }),
+                                reloadCore = true
+                            )
+                        }
+                    )
+
+                    Tab.PROFILES -> ProfilesScreen(
+                        settings = settings,
+                        onImport = { name, url ->
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    val item = store.downloadSubscription(name, url, settings)
+                                    val next = settings.copy(
+                                        profiles = listOf(item) + settings.profiles,
+                                        activeProfileId = item.id
+                                    )
+                                    withContext(Dispatchers.Main) {
+                                        updateSettings(next, reloadCore = true)
+                                        snackbarMsg = "订阅导入成功"
+                                    }
+                                } catch (e: Exception) {
+                                    withContext(Dispatchers.Main) {
+                                        snackbarMsg = "导入失败：${e.message}"
+                                    }
+                                }
+                            }
+                        },
+                        onSelect = { id ->
+                            updateSettings(settings.copy(activeProfileId = id), reloadCore = true)
+                            snackbarMsg = "已切换订阅"
+                        },
+                        onRefresh = { prof ->
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    val updated = store.refreshSubscription(prof, settings)
+                                    val nextList = settings.profiles.map { if (it.id == updated.id) updated else it }
+                                    withContext(Dispatchers.Main) {
+                                        updateSettings(settings.copy(profiles = nextList), reloadCore = true)
+                                        snackbarMsg = "订阅更新成功"
+                                    }
+                                } catch (e: Exception) {
+                                    withContext(Dispatchers.Main) {
+                                        snackbarMsg = "更新失败：${e.message}"
+                                    }
+                                }
+                            }
+                        },
+                        onDelete = { id ->
+                            val remain = settings.profiles.filterNot { it.id == id }
+                            val active = if (settings.activeProfileId == id) remain.firstOrNull()?.id else settings.activeProfileId
+                            updateSettings(settings.copy(profiles = remain, activeProfileId = active))
+                        }
+                    )
+
+                    Tab.SETTINGS -> SettingsScreen(
+                        settings = settings,
+                        onUpdate = { updateSettings(it) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DashboardScreen(
+    settings: AppSettings,
+    snapshot: RuntimeSnapshot,
+    vpnRunning: Boolean,
+    sites: List<SiteStatus>,
+    onToggleVpn: () -> Unit,
+    onSelectMode: (ProxyMode) -> Unit,
+    onCheckSites: () -> Unit
+) {
+    val activeName = settings.profiles.firstOrNull { it.id == settings.activeProfileId }?.name
+        ?: "未导入订阅（请先前往「订阅」页）"
+
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (vpnRunning) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainerLow
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (vpnRunning) "代理服务运行中" else "代理服务未启动",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "当前订阅：$activeName",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (snapshot.running) {
+                            Text(
+                                text = "活跃连接 ${snapshot.activeConnections} · ↓${formatBytes(snapshot.downloadTotal)} ↑${formatBytes(snapshot.uploadTotal)}",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    FilledTonalButton(onClick = onToggleVpn) {
+                        Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (vpnRunning) "停止" else "启动")
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(shape = RoundedCornerShape(20.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("出站模式", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        ProxyMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.proxyMode == mode,
+                                onClick = { onSelectMode(mode) },
+                                label = { Text(mode.label) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(shape = RoundedCornerShape(20.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("常用网站服务状态", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        FilledTonalButton(onClick = onCheckSites) {
+                            Text("一键检测")
+                        }
+                    }
+                    sites.chunked(2).forEach { rowSites ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            rowSites.forEach { s ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(s.name, style = MaterialTheme.typography.bodyMedium)
+                                        val txt = when (s.ok) {
+                                            true -> "${s.latencyMs ?: 0}ms"
+                                            false -> "不可达"
+                                            null -> "未测"
+                                        }
+                                        val col = when (s.ok) {
+                                            true -> Color(0xFF146C2E)
+                                            false -> MaterialTheme.colorScheme.error
+                                            null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                        Text(txt, style = MaterialTheme.typography.labelSmall, color = col)
+                                    }
+                                }
+                            }
+                            if (rowSites.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProxiesScreen(
+    snapshot: RuntimeSnapshot,
+    selectedGroup: String?,
+    onSelectGroup: (String) -> Unit,
+    onSelectNode: (String, String) -> Unit,
+    onTestAll: (ProxyGroup) -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    val group = snapshot.groups.firstOrNull { it.name == selectedGroup }
+
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (!snapshot.running) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("请先在「仪表盘」启动代理服务", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            return
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            snapshot.groups.forEach { g ->
+                FilterChip(
+                    selected = g.name == selectedGroup,
+                    onClick = { onSelectGroup(g.name) },
+                    label = { Text(g.name) }
+                )
+            }
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = search,
+                onValueChange = { search = it },
+                placeholder = { Text("搜索节点名称...") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            if (group != null) {
+                FilledTonalButton(onClick = { onTestAll(group) }) {
+                    Text("测速")
+                }
+            }
+        }
+
+        if (group != null) {
+            val filtered = group.all.filter { search.isBlank() || it.contains(search, ignoreCase = true) }
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(filtered) { nodeName ->
+                    val isSel = nodeName == group.now
+                    val node = snapshot.nodes[nodeName]
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isSel) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceContainerLow
+                        ),
+                        modifier = Modifier.fillMaxWidth().clickable { onSelectNode(group.name, nodeName) }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(nodeName, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(node?.type ?: "Proxy", style = MaterialTheme.typography.labelSmall)
+                            }
+                            val delayTxt = node?.delayMs?.let { "${it} ms" } ?: "未测速"
+                            Text(delayTxt, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RulesScreen(
+    settings: AppSettings,
+    apps: List<InstalledAppInfo>,
+    appsLoaded: Boolean,
+    onToggleApp: (String) -> Unit,
+    onAddDomain: (String) -> Unit,
+    onRemoveDomain: (String) -> Unit
+) {
+    var tab by remember { mutableIntStateOf(0) } // 0=应用排除, 1=域名排除
+    var search by remember { mutableStateOf("") }
+    var showSystem by remember { mutableStateOf(false) }
+    var domainInput by remember { mutableStateOf("") }
+
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = tab == 0,
+                onClick = { tab = 0 },
+                label = { Text("应用排除 (${settings.excludedPackages.size})") }
+            )
+            FilterChip(
+                selected = tab == 1,
+                onClick = { tab = 1 },
+                label = { Text("域名排除 (${settings.excludedDomains.size})") }
+            )
+        }
+
+        if (tab == 0) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("搜索手机应用名或包名...") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                FilterChip(
+                    selected = showSystem,
+                    onClick = { showSystem = !showSystem },
+                    label = { Text("系统应用") }
+                )
+            }
+
+            if (!appsLoaded) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            } else {
+                val visible = remember(apps, search, showSystem, settings.excludedPackages) {
+                    apps.filter { app ->
+                        (showSystem || !app.isSystem || app.packageName in settings.excludedPackages) &&
+                            (search.isBlank() ||
+                                app.appName.contains(search, true) ||
+                                app.packageName.contains(search, true))
+                    }.sortedByDescending { it.packageName in settings.excludedPackages }
+                }
+
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(visible, key = { it.packageName }) { app ->
+                        val excluded = app.packageName in settings.excludedPackages
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (excluded) MaterialTheme.colorScheme.secondaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerLow
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onToggleApp(app.packageName) }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val bmp = remember(app.packageName) { app.icon?.toBitmapSafe() }
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = app.appName,
+                                        modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp))
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(app.appName, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(app.packageName, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Switch(checked = excluded, onCheckedChange = { onToggleApp(app.packageName) })
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = domainInput,
+                    onValueChange = { domainInput = it },
+                    placeholder = { Text("如 baidu.com、internal.corp") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(onClick = {
+                    if (domainInput.isNotBlank()) {
+                        onAddDomain(domainInput)
+                        domainInput = ""
+                    }
+                }) {
+                    Text("添加")
+                }
+            }
+
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(settings.excludedDomains) { dom ->
+                    Card(shape = RoundedCornerShape(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(dom, fontWeight = FontWeight.Medium)
+                                Text("DOMAIN-SUFFIX,$dom,DIRECT", style = MaterialTheme.typography.labelSmall)
+                            }
+                            IconButton(onClick = { onRemoveDomain(dom) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "删除")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfilesScreen(
+    settings: AppSettings,
+    onImport: (String, String) -> Unit,
+    onSelect: (String) -> Unit,
+    onRefresh: (ProfileItem) -> Unit,
+    onDelete: (String) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Card(shape = RoundedCornerShape(20.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("导入订阅链接", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        placeholder = { Text("订阅名称（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        placeholder = { Text("粘贴订阅链接 https://...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            if (url.isNotBlank()) {
+                                onImport(name, url)
+                                name = ""
+                                url = ""
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("下载并启用")
+                    }
+                }
+            }
+        }
+
+        items(settings.profiles, key = { it.id }) { prof ->
+            val active = prof.id == settings.activeProfileId
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (active) MaterialTheme.colorScheme.primaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainerLow
+                )
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(prof.name, fontWeight = FontWeight.SemiBold)
+                            Text("更新于 ${prof.updatedAt}", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Row {
+                            if (!active) {
+                                TextButton(onClick = { onSelect(prof.id) }) { Text("启用") }
+                            }
+                            IconButton(onClick = { onRefresh(prof) }) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "更新")
+                            }
+                            IconButton(onClick = { onDelete(prof.id) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "删除")
+                            }
+                        }
+                    }
+
+                    if (prof.totalBytes != null && prof.totalBytes > 0) {
+                        val used = prof.usedBytes ?: 0L
+                        val progress = (used.toFloat() / prof.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp))
+                        )
+                        val exp = prof.expireTimestamp?.let {
+                            SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(it * 1000))
+                        } ?: "长期有效"
+                        Text(
+                            text = "已用 ${formatBytes(used)} / ${formatBytes(prof.totalBytes)} · 到期 $exp",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsScreen(
+    settings: AppSettings,
+    onUpdate: (AppSettings) -> Unit
+) {
+    var ua by remember(settings.userAgent) { mutableStateOf(settings.userAgent) }
+
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Card(shape = RoundedCornerShape(20.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("外观", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("深色模式")
+                        Switch(checked = settings.darkMode, onCheckedChange = { onUpdate(settings.copy(darkMode = it)) })
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("动态壁纸取色 (Material You)")
+                        Switch(checked = settings.dynamicColor, onCheckedChange = { onUpdate(settings.copy(dynamicColor = it)) })
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(shape = RoundedCornerShape(20.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("请求", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    OutlinedTextField(
+                        value = ua,
+                        onValueChange = { ua = it },
+                        label = { Text("用户代理 (User-Agent)") },
+                        placeholder = { Text("默认") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FilledTonalButton(
+                        onClick = { onUpdate(settings.copy(userAgent = ua.trim())) },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("保存 User-Agent")
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("校验 TLS 证书")
+                            Text(
+                                "关闭证书校验后，订阅可能遭中间人攻击。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(checked = settings.verifyTls, onCheckedChange = { onUpdate(settings.copy(verifyTls = it)) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun loadInstalledApps(context: Context): List<InstalledAppInfo> {
+    val pm = context.packageManager
+    return pm.getInstalledApplications(0)
+        .filter { it.packageName != context.packageName }
+        .map { info ->
+            InstalledAppInfo(
+                packageName = info.packageName,
+                appName = pm.getApplicationLabel(info).toString(),
+                isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                icon = runCatching { pm.getApplicationIcon(info) }.getOrNull()
+            )
+        }
+        .sortedBy { it.appName.lowercase() }
+}
+
+private fun Drawable.toBitmapSafe(): Bitmap? {
+    return try {
+        if (this is BitmapDrawable && bitmap != null) return bitmap
+        val w = intrinsicWidth.coerceAtLeast(48).coerceAtMost(96)
+        val h = intrinsicHeight.coerceAtLeast(48).coerceAtMost(96)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        setBounds(0, 0, canvas.width, canvas.height)
+        draw(canvas)
+        bmp
+    } catch (_: Exception) {
+        null
+    }
+}
