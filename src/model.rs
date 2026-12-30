@@ -159,6 +159,14 @@ pub struct ProfileItem {
     pub file_path: String,
     pub updated_at: String,
     pub node_count: usize,
+    #[serde(default)]
+    pub used_bytes: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub expire_timestamp: Option<i64>,
+    #[serde(default)]
+    pub updated_timestamp: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +232,8 @@ pub struct AppSettings {
     pub user_agent: String,
     #[serde(default = "default_true")]
     pub verify_tls: bool,
+    #[serde(default)]
+    pub sub_auto_update_hours: u32,
     pub active_profile_id: Option<String>,
     pub exclusion_mode: ExclusionMode,
     pub profiles: Vec<ProfileItem>,
@@ -250,6 +260,7 @@ impl Default for AppSettings {
             bypass_domains: "localhost;127.*;10.*;172.16.*;192.168.*;<local>".to_string(),
             user_agent: String::new(),
             verify_tls: true,
+            sub_auto_update_hours: 24,
             active_profile_id: None,
             exclusion_mode: ExclusionMode::Blacklist,
             profiles: Vec::new(),
@@ -416,6 +427,14 @@ pub struct ExitIpInfo {
     pub ip: String,
     pub location: String,
     pub isp: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub latest_version: String,
+    pub download_url: Option<String>,
+    pub html_url: String,
+    pub release_notes: String,
 }
 
 #[derive(Debug, Clone)]

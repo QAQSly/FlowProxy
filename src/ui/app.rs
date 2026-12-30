@@ -6,12 +6,14 @@ use crate::mihomo::MihomoManager;
 use crate::model::{
     AppExclusionRule, AppRuleKind, AppSettings, ConnectionsSnapshot, DomainExclusionRule,
     DomainRuleKind, ExclusionMode, ExitIpInfo, LogEntry, ProxyMode, RunningProcess,
-    RuntimeSnapshot, SeedColor, SiteStatus, format_bytes,
+    RuntimeSnapshot, SeedColor, SiteStatus, UpdateInfo, format_bytes,
 };
 use crate::platform::{
     is_elevated, list_running_processes, pick_directory, pick_executable_file, pick_mihomo_binary,
     set_auto_start, set_system_proxy,
 };
+use crate::tray::{TrayCommand, hide_main_window, start_system_tray};
+use crate::updater::{CURRENT_VERSION, check_for_updates, download_and_schedule_replace};
 use crate::ui::theme::M3Palette;
 use crate::ui::widgets::{M3ButtonStyle, delay_colors, m3_badge, m3_button, m3_card, m3_switch, m3_tonal_card, nav_rail_item};
 use gpui_kit::assets::IconName;
@@ -48,9 +50,10 @@ pub struct FlowProxyApp {
     down_speed_bps: u64,
     up_speed_bps: u64,
     speed_history: Vec<u64>,
-    // 常用网站服务状态 & 出口 IP
+    // 常用网站服务状态 & 出口 IP & 版本更新
     sites: Vec<SiteStatus>,
     exit_ip: Option<ExitIpInfo>,
+    available_update: Option<UpdateInfo>,
     // 日志页状态
     logs: Vec<LogEntry>,
     log_level_filter: u8, // 0=全部, 1=INFO, 2=WARN, 3=ERROR
@@ -146,6 +149,7 @@ impl FlowProxyApp {
             speed_history: vec![0; 24],
             sites: SiteStatus::default_sites(),
             exit_ip: None,
+            available_update: None,
             logs: Vec::new(),
             log_level_filter: 0,
             sort_nodes_by_delay: false,
@@ -173,8 +177,12 @@ impl FlowProxyApp {
 
         // 如果系统里已有正在运行的 mihomo 控制器，启动时自动读取一次快照
         app.refresh_snapshot_async(cx);
-        // 后台轻量化定时轮询：仅在「请求」页且开启自动刷新、内核运行时每 1.5s 异步刷新连接列表
+        // 后台轻量化定时轮询：仅在「仪表盘/请求/日志」页按需刷新
         app.start_connections_poller(cx);
+        // 启动 Windows 系统托盘并监听菜单指令
+        app.start_tray_listener(cx);
+        // 启动后延迟静默检查更新与订阅定时自动更新
+        app.start_background_maintenance(cx);
         app
     }
 
@@ -199,6 +207,169 @@ impl FlowProxyApp {
 
     fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_toast = Some((msg.into(), is_error));
+    }
+
+    fn start_tray_listener(&mut self, cx: &mut Context<Self>) {
+        let rx = start_system_tray();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                bg.timer(std::time::Duration::from_millis(150)).await;
+                while let Ok(cmd) = rx.try_recv() {
+                    let _ = this.update(cx, |app, cx| match cmd {
+                        TrayCommand::ShowWindow | TrayCommand::HideWindow => {}
+                        TrayCommand::ToggleSystemProxy => app.toggle_system_proxy(cx),
+                        TrayCommand::SetMode(m) => app.switch_proxy_mode(m, cx),
+                        TrayCommand::Quit => {
+                            if app.settings.system_proxy {
+                                let _ = set_system_proxy(
+                                    false,
+                                    app.settings.mixed_port,
+                                    &app.settings.bypass_domains,
+                                );
+                            }
+                            app.mihomo.stop();
+                            std::process::exit(0);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_background_maintenance(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            // 启动 5 秒后静默检查一次新版本
+            bg.timer(std::time::Duration::from_secs(5)).await;
+            let info = this
+                .update(cx, |app, _| (app.settings.mixed_port, app.snapshot.core_running))
+                .ok();
+            if let Some((port, running)) = info {
+                if let Ok(Some(upd)) = bg
+                    .spawn(async move { check_for_updates(port, running) })
+                    .await
+                {
+                    let _ = this.update(cx, |app, cx| {
+                        app.available_update = Some(upd);
+                        cx.notify();
+                    });
+                }
+            }
+
+            // 每 10 分钟检查一次是否需要自动静默更新当前订阅
+            loop {
+                bg.timer(std::time::Duration::from_secs(600)).await;
+                let task = this
+                    .update(cx, |app, _| {
+                        let hours = app.settings.sub_auto_update_hours;
+                        if hours == 0 {
+                            return None;
+                        }
+                        let active_id = app.settings.active_profile_id.as_ref()?;
+                        let prof = app.settings.profiles.iter().find(|p| &p.id == active_id)?;
+                        let now_ts = chrono::Local::now().timestamp();
+                        if now_ts - prof.updated_timestamp >= (hours as i64) * 3600 {
+                            Some((
+                                prof.clone(),
+                                app.settings.user_agent.clone(),
+                                app.settings.verify_tls,
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+
+                if let Some((prof, ua, verify_tls)) = task {
+                    let res = bg
+                        .spawn(async move { refresh_subscription(&prof, &ua, verify_tls) })
+                        .await;
+                    if let Ok(updated) = res {
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(slot) = app
+                                .settings
+                                .profiles
+                                .iter_mut()
+                                .find(|x| x.id == updated.id)
+                            {
+                                *slot = updated;
+                            }
+                            app.reload_or_save_runtime("已自动更新当前订阅", cx);
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn check_updates_manual(&mut self, cx: &mut Context<Self>) {
+        let port = self.settings.mixed_port;
+        let running = self.snapshot.core_running;
+        self.busy_text = Some("正在检查 GitHub 最新版本...".to_string());
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move { check_for_updates(port, running) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                match res {
+                    Ok(Some(upd)) => {
+                        let ver = upd.latest_version.clone();
+                        app.available_update = Some(upd);
+                        app.set_toast(format!("发现新版本 {}，可一键自动更新", ver), false);
+                    }
+                    Ok(None) => {
+                        app.available_update = None;
+                        app.set_toast(format!("当前 v{} 已是最新版本", CURRENT_VERSION), false);
+                    }
+                    Err(e) => app.set_toast(format!("{}", e), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_self_update(&mut self, download_url: String, cx: &mut Context<Self>) {
+        let port = self.settings.mixed_port;
+        let running = self.snapshot.core_running;
+        self.busy_text = Some("正在下载新版本并准备原地更新重启...".to_string());
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move { download_and_schedule_replace(&download_url, port, running) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                match res {
+                    Ok(()) => {
+                        if app.settings.system_proxy {
+                            let _ = set_system_proxy(
+                                false,
+                                app.settings.mixed_port,
+                                &app.settings.bypass_domains,
+                            );
+                        }
+                        app.mihomo.stop();
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        app.set_toast(format!("自动更新失败: {}", e), true);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_connections_poller(&mut self, cx: &mut Context<Self>) {
@@ -1124,7 +1295,7 @@ impl FlowProxyApp {
                         })),
                     ),
             )
-            // 底部快捷控制：明暗主题 + 内核电源按钮（固定不滚动）
+            // 底部快捷控制：隐藏到托盘 + 明暗主题 + 内核电源按钮（固定不滚动）
             .child(
                 div()
                     .flex_shrink_0()
@@ -1136,6 +1307,23 @@ impl FlowProxyApp {
                     .flex_col()
                     .items_center()
                     .gap(px(8.))
+                    .child(
+                        div()
+                            .id("quick-hide-tray")
+                            .cursor_pointer()
+                            .size(px(36.))
+                            .rounded_full()
+                            .bg(p.surface_container_high)
+                            .text_color(p.on_surface_variant)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(15.))
+                            .child(IconName::Minimize2)
+                            .on_click(cx.listener(|_, _, _, _| {
+                                hide_main_window();
+                            })),
+                    )
                     .child(
                         div()
                             .id("quick-theme-toggle")
@@ -3383,7 +3571,70 @@ impl FlowProxyApp {
                     .child(
                         div()
                             .flex()
-                            .justify_end()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("自动更新："),
+                                    )
+                                    .child(
+                                        [(0u32, "关闭"), (12, "12h"), (24, "24h"), (72, "72h")]
+                                            .into_iter()
+                                            .fold(div().flex().gap(px(6.)), |row, (h, label)| {
+                                                let active = self.settings.sub_auto_update_hours == h;
+                                                row.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "sub-auto-{}",
+                                                            h
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .px(px(10.))
+                                                        .py(px(4.))
+                                                        .rounded_full()
+                                                        .bg(if active {
+                                                            p.secondary_container
+                                                        } else {
+                                                            p.surface_container_low
+                                                        })
+                                                        .text_color(if active {
+                                                            p.on_secondary_container
+                                                        } else {
+                                                            p.on_surface_variant
+                                                        })
+                                                        .text_size(px(11.))
+                                                        .child(label)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.settings.sub_auto_update_hours =
+                                                                    h;
+                                                                this.persist();
+                                                                this.set_toast(
+                                                                    if h == 0 {
+                                                                        "已关闭订阅自动更新".to_string()
+                                                                    } else {
+                                                                        format!(
+                                                                            "已设置每 {} 小时自动更新订阅",
+                                                                            h
+                                                                        )
+                                                                    },
+                                                                    false,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
                             .child(
                                 m3_button(
                                     "btn-import-sub",
@@ -3487,6 +3738,66 @@ impl FlowProxyApp {
                                             .text_color(p.on_surface_variant)
                                             .truncate()
                                             .child(format!("更新于 {} · {}", prof.updated_at, prof.url)),
+                                    )
+                                    .when_some(
+                                        prof.total_bytes.filter(|&t| t > 0),
+                                        |el, total| {
+                                            let used = prof.used_bytes.unwrap_or(0);
+                                            let pct = ((used as f64 / total as f64) * 100.0)
+                                                .clamp(0.0, 100.0);
+                                            let expire_txt = prof
+                                                .expire_timestamp
+                                                .and_then(|ts| {
+                                                    chrono::DateTime::from_timestamp(ts, 0).map(
+                                                        |dt| {
+                                                            format!(
+                                                                " · 到期 {}",
+                                                                dt.with_timezone(&chrono::Local)
+                                                                    .format("%Y-%m-%d")
+                                                            )
+                                                        },
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| " · 长期有效".to_string());
+                                            el.child(
+                                                div()
+                                                    .mt(px(6.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .w(px(280.))
+                                                            .h(px(6.))
+                                                            .rounded_full()
+                                                            .bg(p.surface_container_highest)
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .w(px((280.0 * pct as f32 / 100.0)
+                                                                        .max(4.0)))
+                                                                    .rounded_full()
+                                                                    .bg(if pct > 85.0 {
+                                                                        p.error
+                                                                    } else {
+                                                                        p.primary
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(p.on_surface_variant)
+                                                            .child(format!(
+                                                                "已用 {} / {} ({:.0}%){}",
+                                                                format_bytes(used),
+                                                                format_bytes(total),
+                                                                pct,
+                                                                expire_txt
+                                                            )),
+                                                    ),
+                                            )
+                                        },
                                     ),
                             )
                             .child(
@@ -3912,6 +4223,101 @@ impl FlowProxyApp {
                                 })),
                             ),
                     ),
+            )
+            // 关于与自动更新
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child("关于与自动更新"),
+                                    )
+                                    .child(m3_badge(
+                                        format!("v{}", CURRENT_VERSION),
+                                        p.secondary_container,
+                                        p.on_secondary_container,
+                                    )),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-check-update",
+                                    "检查更新",
+                                    Some(IconName::RefreshCw),
+                                    M3ButtonStyle::Tonal,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.check_updates_manual(cx);
+                                })),
+                            ),
+                    )
+                    .when_some(self.available_update.clone(), |el, upd| {
+                        el.child(
+                            div()
+                                .rounded(px(14.))
+                                .bg(p.primary_container)
+                                .p(px(14.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.on_primary_container)
+                                                .child(format!(
+                                                    "发现新版本 {}",
+                                                    upd.latest_version
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(p.on_primary_container.opacity(0.85))
+                                                .child(if upd.release_notes.trim().is_empty() {
+                                                    upd.html_url.clone()
+                                                } else {
+                                                    upd.release_notes.clone()
+                                                }),
+                                        ),
+                                )
+                                .when_some(upd.download_url.clone(), |el2, url| {
+                                    el2.child(
+                                        m3_button(
+                                            "btn-do-self-update",
+                                            "立即下载并更新",
+                                            Some(IconName::Download),
+                                            M3ButtonStyle::Filled,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trigger_self_update(url.clone(), cx);
+                                        })),
+                                    )
+                                }),
+                        )
+                    }),
             )
             // 常规设置（开机自启 / 局域网共享 / IPv6 / 日志级别）
             .child(
@@ -4389,6 +4795,25 @@ impl Render for FlowProxyApp {
                                             p.secondary_container,
                                             p.on_secondary_container,
                                         ))
+                                    })
+                                    .when_some(self.available_update.clone(), |el, upd| {
+                                        el.child(
+                                            div()
+                                                .id("header-update-pill")
+                                                .cursor_pointer()
+                                                .px(px(12.))
+                                                .py(px(4.))
+                                                .rounded_full()
+                                                .bg(p.primary_container)
+                                                .text_color(p.on_primary_container)
+                                                .text_size(px(11.))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child(format!("发现新版 {}", upd.latest_version))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.page = NavPage::Settings;
+                                                    cx.notify();
+                                                })),
+                                        )
                                     }),
                             )
                             .when_some(self.status_toast.clone(), |el, (msg, is_err)| {

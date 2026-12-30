@@ -4,7 +4,9 @@ mod config;
 mod mihomo;
 mod model;
 mod platform;
+mod tray;
 mod ui;
+mod updater;
 
 use gpui_kit::{AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};
 use ui::app::FlowProxyApp;

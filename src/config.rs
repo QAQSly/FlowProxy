@@ -56,6 +56,57 @@ fn build_sub_client(user_agent: &str, verify_tls: bool) -> Result<reqwest::block
         .build()?)
 }
 
+/// 解析机场订阅响应头 `subscription-userinfo: upload=123; download=456; total=789; expire=1735689600`
+fn parse_subscription_userinfo(header_val: Option<&str>) -> (Option<u64>, Option<u64>, Option<i64>) {
+    let Some(raw) = header_val else {
+        return (None, None, None);
+    };
+    let mut upload: u64 = 0;
+    let mut download: u64 = 0;
+    let mut has_usage = false;
+    let mut total: Option<u64> = None;
+    let mut expire: Option<i64> = None;
+
+    for part in raw.split(';') {
+        let mut kv = part.trim().splitn(2, '=');
+        let k = kv.next().unwrap_or("").trim().to_lowercase();
+        let v = kv.next().unwrap_or("").trim();
+        match k.as_str() {
+            "upload" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    upload = n;
+                    has_usage = true;
+                }
+            }
+            "download" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    download = n;
+                    has_usage = true;
+                }
+            }
+            "total" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    total = Some(n);
+                }
+            }
+            "expire" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    if n > 0 {
+                        expire = Some(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (
+        has_usage.then_some(upload.saturating_add(download)),
+        total,
+        expire,
+    )
+}
+
 /// 从订阅链接拉取 Clash / mihomo YAML 配置并保存到本地 profiles 目录
 pub fn download_subscription(
     name: &str,
@@ -79,6 +130,14 @@ pub fn download_subscription(
         return Err(anyhow!("订阅服务器返回状态码: {}", resp.status()));
     }
 
+    let userinfo_hdr = resp
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let (used_bytes, total_bytes, expire_timestamp) =
+        parse_subscription_userinfo(userinfo_hdr.as_deref());
+
     let body = resp.text()?;
     let yaml: Value = serde_yaml::from_str(&body)
         .with_context(|| "订阅内容不是有效的 Clash YAML 格式（请确认机场提供的是 Clash 订阅链接）")?;
@@ -93,8 +152,9 @@ pub fn download_subscription(
     let profile_path = app_data_dir().join("profiles").join(format!("{}.yaml", id));
     fs::write(&profile_path, &body)?;
 
+    let now = Local::now();
     let display_name = if name.trim().is_empty() {
-        format!("订阅 {}", Local::now().format("%m-%d %H:%M"))
+        format!("订阅 {}", now.format("%m-%d %H:%M"))
     } else {
         name.trim().to_string()
     };
@@ -104,8 +164,12 @@ pub fn download_subscription(
         name: display_name,
         url: url.to_string(),
         file_path: profile_path.to_string_lossy().to_string(),
-        updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        updated_at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
         node_count,
+        used_bytes,
+        total_bytes,
+        expire_timestamp,
+        updated_timestamp: now.timestamp(),
     })
 }
 
@@ -121,6 +185,14 @@ pub fn refresh_subscription(
     if !resp.status().is_success() {
         return Err(anyhow!("更新失败，状态码: {}", resp.status()));
     }
+    let userinfo_hdr = resp
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let (used_bytes, total_bytes, expire_timestamp) =
+        parse_subscription_userinfo(userinfo_hdr.as_deref());
+
     let body = resp.text()?;
     let yaml: Value = serde_yaml::from_str(&body)
         .with_context(|| "更新后的内容不是有效的 Clash YAML")?;
@@ -133,9 +205,20 @@ pub fn refresh_subscription(
 
     fs::write(&profile.file_path, &body)?;
 
+    let now = Local::now();
     let mut updated = profile.clone();
-    updated.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    updated.updated_at = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    updated.updated_timestamp = now.timestamp();
     updated.node_count = node_count;
+    if used_bytes.is_some() {
+        updated.used_bytes = used_bytes;
+    }
+    if total_bytes.is_some() {
+        updated.total_bytes = total_bytes;
+    }
+    if expire_timestamp.is_some() {
+        updated.expire_timestamp = expire_timestamp;
+    }
     Ok(updated)
 }
 
