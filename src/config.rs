@@ -170,6 +170,7 @@ pub fn download_subscription(
         total_bytes,
         expire_timestamp,
         updated_timestamp: now.timestamp(),
+        auto_update_hours: 24,
     })
 }
 

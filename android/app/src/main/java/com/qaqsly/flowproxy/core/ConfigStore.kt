@@ -44,7 +44,9 @@ class ConfigStore(private val context: Context) {
                         updatedAt = o.optString("updatedAt", ""),
                         usedBytes = if (o.has("usedBytes") && !o.isNull("usedBytes")) o.getLong("usedBytes") else null,
                         totalBytes = if (o.has("totalBytes") && !o.isNull("totalBytes")) o.getLong("totalBytes") else null,
-                        expireTimestamp = if (o.has("expireTimestamp") && !o.isNull("expireTimestamp")) o.getLong("expireTimestamp") else null
+                        expireTimestamp = if (o.has("expireTimestamp") && !o.isNull("expireTimestamp")) o.getLong("expireTimestamp") else null,
+                        autoUpdateHours = o.optInt("autoUpdateHours", 24),
+                        updatedTimestamp = o.optLong("updatedTimestamp", 0L)
                     )
                 )
             }
@@ -100,6 +102,8 @@ class ConfigStore(private val context: Context) {
                     if (p.usedBytes != null) put("usedBytes", p.usedBytes)
                     if (p.totalBytes != null) put("totalBytes", p.totalBytes)
                     if (p.expireTimestamp != null) put("expireTimestamp", p.expireTimestamp)
+                    put("autoUpdateHours", p.autoUpdateHours)
+                    put("updatedTimestamp", p.updatedTimestamp)
                 })
             }
             put("profiles", pArr)
@@ -162,7 +166,8 @@ class ConfigStore(private val context: Context) {
             val id = UUID.randomUUID().toString()
             val outFile = File(profilesDir, "$id.yaml")
             outFile.writeText(body)
-            val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+            val nowMs = System.currentTimeMillis()
+            val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(nowMs))
             return ProfileItem(
                 id = id,
                 name = name.trim().ifEmpty { "订阅 $now" },
@@ -171,7 +176,9 @@ class ConfigStore(private val context: Context) {
                 updatedAt = now,
                 usedBytes = used,
                 totalBytes = total,
-                expireTimestamp = expire
+                expireTimestamp = expire,
+                autoUpdateHours = 24,
+                updatedTimestamp = nowMs / 1000L
             )
         }
     }
@@ -184,12 +191,14 @@ class ConfigStore(private val context: Context) {
             val body = resp.body?.string() ?: throw IllegalStateException("订阅内容为空")
             val (used, total, expire) = parseUserInfo(resp.header("subscription-userinfo"))
             File(profile.filePath).writeText(body)
-            val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+            val nowMs = System.currentTimeMillis()
+            val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(nowMs))
             return profile.copy(
                 updatedAt = now,
                 usedBytes = used ?: profile.usedBytes,
                 totalBytes = total ?: profile.totalBytes,
-                expireTimestamp = expire ?: profile.expireTimestamp
+                expireTimestamp = expire ?: profile.expireTimestamp,
+                updatedTimestamp = nowMs / 1000L
             )
         }
     }

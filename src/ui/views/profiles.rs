@@ -269,7 +269,86 @@ impl FlowProxyApp {
                                                     ),
                                             )
                                         },
-                                    ),
+                                    )
+                                    .child({
+                                        let pid_auto = prof.id.clone();
+                                        let cur_hours = prof.auto_update_hours;
+                                        div()
+                                            .mt(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(p.on_surface_variant)
+                                                    .child("自动更新间隔："),
+                                            )
+                                            .child(
+                                                [
+                                                    (0u32, "关闭"),
+                                                    (6, "6h"),
+                                                    (12, "12h"),
+                                                    (24, "24h"),
+                                                    (72, "72h"),
+                                                ]
+                                                .into_iter()
+                                                .fold(div().flex().gap(px(5.)), |row, (h, lbl)| {
+                                                    let sel = cur_hours == h;
+                                                    let pid = pid_auto.clone();
+                                                    row.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "prof-auto-{}-{}",
+                                                                pid, h
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .px(px(9.))
+                                                            .py(px(3.))
+                                                            .rounded_full()
+                                                            .bg(if sel {
+                                                                p.primary
+                                                            } else {
+                                                                p.surface_container_low
+                                                            })
+                                                            .text_color(if sel {
+                                                                p.on_primary
+                                                            } else {
+                                                                p.on_surface_variant
+                                                            })
+                                                            .text_size(px(11.))
+                                                            .child(lbl)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(slot) = this
+                                                                        .settings
+                                                                        .profiles
+                                                                        .iter_mut()
+                                                                        .find(|x| x.id == pid)
+                                                                    {
+                                                                        slot.auto_update_hours = h;
+                                                                    }
+                                                                    this.persist();
+                                                                    this.set_toast(
+                                                                        if h == 0 {
+                                                                            "已关闭该订阅自动更新"
+                                                                                .to_string()
+                                                                        } else {
+                                                                            format!(
+                                                                                "已设置该订阅每 {} 小时自动更新",
+                                                                                h
+                                                                            )
+                                                                        },
+                                                                        false,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                            )
+                                    }),
                             )
                             .child(
                                 div()

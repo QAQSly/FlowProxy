@@ -124,13 +124,28 @@ fun FlowProxyApp(
         }
     }
 
-    // 启动 4 秒后静默检查一次 GitHub 新版本
+    // 启动 4 秒后静默检查一次 GitHub 新版本 + 后台按每条订阅的间隔自动更新订阅
     LaunchedEffect(Unit) {
         delay(4000)
         runCatching {
             withContext(Dispatchers.IO) { AppUpdater.checkLatest(settings.mixedPort, snapshot.running) }
         }.onSuccess { info ->
             if (info != null) updateInfo = info
+        }
+        while (true) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val due = settings.profiles.filter {
+                it.autoUpdateHours > 0 && (nowSec - it.updatedTimestamp) >= it.autoUpdateHours * 3600L
+            }
+            for (prof in due) {
+                runCatching {
+                    withContext(Dispatchers.IO) { store.refreshSubscription(prof, settings) }
+                }.onSuccess { updated ->
+                    val nextList = settings.profiles.map { if (it.id == updated.id) updated else it }
+                    updateSettings(settings.copy(profiles = nextList), reloadCore = updated.id == settings.activeProfileId)
+                }
+            }
+            delay(600_000L)
         }
     }
 
@@ -319,6 +334,13 @@ fun FlowProxyApp(
                             val remain = settings.profiles.filterNot { it.id == id }
                             val active = if (settings.activeProfileId == id) remain.firstOrNull()?.id else settings.activeProfileId
                             updateSettings(settings.copy(profiles = remain, activeProfileId = active))
+                        },
+                        onSetAutoUpdate = { id, hours ->
+                            val nextList = settings.profiles.map {
+                                if (it.id == id) it.copy(autoUpdateHours = hours) else it
+                            }
+                            updateSettings(settings.copy(profiles = nextList))
+                            snackbarMsg = if (hours == 0) "已关闭该订阅自动更新" else "已设置每 ${hours} 小时自动更新"
                         }
                     )
 
@@ -728,7 +750,8 @@ private fun ProfilesScreen(
     onImport: (String, String) -> Unit,
     onSelect: (String) -> Unit,
     onRefresh: (ProfileItem) -> Unit,
-    onDelete: (String) -> Unit
+    onDelete: (String) -> Unit,
+    onSetAutoUpdate: (String, Int) -> Unit
 ) {
     var name by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
@@ -817,6 +840,21 @@ private fun ProfilesScreen(
                             text = "已用 ${formatBytes(used)} / ${formatBytes(prof.totalBytes)} · 到期 $exp",
                             style = MaterialTheme.typography.labelSmall
                         )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("自动更新：", style = MaterialTheme.typography.labelSmall)
+                        listOf(0 to "关闭", 6 to "6h", 12 to "12h", 24 to "24h", 72 to "72h").forEach { (h, label) ->
+                            FilterChip(
+                                selected = prof.autoUpdateHours == h,
+                                onClick = { onSetAutoUpdate(prof.id, h) },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
                     }
                 }
             }

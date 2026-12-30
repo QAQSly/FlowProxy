@@ -276,37 +276,39 @@ impl FlowProxyApp {
                 }
             }
 
-            // 每 10 分钟检查一次是否需要自动静默更新当前订阅
+            // 每 10 分钟检查一次各订阅是否到达各自配置的自动更新间隔
             loop {
                 bg.timer(std::time::Duration::from_secs(600)).await;
-                let task = this
+                let due_tasks: Vec<(crate::model::ProfileItem, String, bool)> = this
                     .update(cx, |app, _| {
-                        let hours = app.settings.sub_auto_update_hours;
-                        if hours == 0 {
-                            return None;
-                        }
-                        let active_id = app.settings.active_profile_id.as_ref()?;
-                        let prof = app.settings.profiles.iter().find(|p| &p.id == active_id)?;
                         let now_ts = chrono::Local::now().timestamp();
-                        if now_ts - prof.updated_timestamp >= (hours as i64) * 3600 {
-                            Some((
-                                prof.clone(),
-                                app.settings.user_agent.clone(),
-                                app.settings.verify_tls,
-                            ))
-                        } else {
-                            None
-                        }
+                        app.settings
+                            .profiles
+                            .iter()
+                            .filter(|p| {
+                                p.auto_update_hours > 0
+                                    && now_ts - p.updated_timestamp
+                                        >= (p.auto_update_hours as i64) * 3600
+                            })
+                            .map(|p| {
+                                (
+                                    p.clone(),
+                                    app.settings.user_agent.clone(),
+                                    app.settings.verify_tls,
+                                )
+                            })
+                            .collect()
                     })
-                    .ok()
-                    .flatten();
+                    .unwrap_or_default();
 
-                if let Some((prof, ua, verify_tls)) = task {
+                for (prof, ua, verify_tls) in due_tasks {
                     let res = bg
                         .spawn(async move { refresh_subscription(&prof, &ua, verify_tls) })
                         .await;
                     if let Ok(updated) = res {
                         let _ = this.update(cx, |app, cx| {
+                            let is_active =
+                                app.settings.active_profile_id.as_deref() == Some(updated.id.as_str());
                             if let Some(slot) = app
                                 .settings
                                 .profiles
@@ -315,7 +317,12 @@ impl FlowProxyApp {
                             {
                                 *slot = updated;
                             }
-                            app.reload_or_save_runtime("已自动更新当前订阅", cx);
+                            if is_active {
+                                app.reload_or_save_runtime("已自动更新当前订阅", cx);
+                            } else {
+                                app.persist();
+                                cx.notify();
+                            }
                         });
                     }
                 }

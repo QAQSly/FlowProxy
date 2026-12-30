@@ -151,6 +151,10 @@ fn escape_regex_path(input: &str) -> String {
     out
 }
 
+fn default_profile_update_hours() -> u32 {
+    24
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileItem {
     pub id: String,
@@ -167,6 +171,8 @@ pub struct ProfileItem {
     pub expire_timestamp: Option<i64>,
     #[serde(default)]
     pub updated_timestamp: i64,
+    #[serde(default = "default_profile_update_hours")]
+    pub auto_update_hours: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -79,12 +79,28 @@ object MihomoCore {
         process = pb.start()
     }
 
+    @Synchronized
     fun stop() {
+        val p = process
+        process = null
+        if (p != null) {
+            try {
+                p.destroy()
+                if (!p.waitFor(600, TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly()
+                    p.waitFor(600, TimeUnit.MILLISECONDS)
+                }
+            } catch (_: Exception) {
+                try {
+                    p.destroyForcibly()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        // 兜底清理任何残留的 libmihomo.so 进程，确保 7897/9097 端口彻底释放
         try {
-            process?.destroy()
+            Runtime.getRuntime().exec(arrayOf("sh", "-c", "pkill -9 -f libmihomo.so || true")).waitFor(400, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
-        } finally {
-            process = null
         }
     }
 

@@ -16,7 +16,9 @@ data class ProfileItem(
     val updatedAt: String,
     val usedBytes: Long? = null,
     val totalBytes: Long? = null,
-    val expireTimestamp: Long? = null
+    val expireTimestamp: Long? = null,
+    val autoUpdateHours: Int = 24,
+    val updatedTimestamp: Long = 0L
 )
 
 data class InstalledAppInfo(

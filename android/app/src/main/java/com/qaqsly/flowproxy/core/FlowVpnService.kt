@@ -12,6 +12,7 @@ import android.os.ParcelFileDescriptor
 import com.qaqsly.flowproxy.MainActivity
 import hev.htproxy.TProxyService
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
  * 原生 Android VpnService：
@@ -23,6 +24,7 @@ import java.io.File
  */
 class FlowVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
+    private val worker = Executors.newSingleThreadExecutor()
 
     companion object {
         const val ACTION_START = "com.qaqsly.flowproxy.ACTION_START"
@@ -41,16 +43,19 @@ class FlowVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopVpn()
+            worker.execute { stopVpnInternal(stopServiceSelf = true) }
             return START_NOT_STICKY
         }
-        startVpn()
+        createNotificationChannel()
+        startForeground(NOTIF_ID, buildNotification("FlowProxy 正在启动..."))
+        worker.execute { startVpnInternal() }
         return START_STICKY
     }
 
-    private fun startVpn() {
-        createNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification("FlowProxy 代理服务运行中"))
+    private fun startVpnInternal() {
+        // 先彻底清理上一次可能残留的 TUN 与内核进程，防止二次启动端口冲突
+        stopVpnInternal(stopServiceSelf = false)
+        Thread.sleep(200)
         lastError = null
 
         val store = ConfigStore(this)
@@ -60,26 +65,28 @@ class FlowVpnService : VpnService() {
             MihomoCore.start(this, store, settings)
         } catch (e: Exception) {
             lastError = e.message ?: "启动 mihomo 内核失败"
-            stopVpn()
+            stopVpnInternal(stopServiceSelf = true)
             return
         }
 
-        // 等待 mihomo 端口就绪（最多 5 秒）
+        // 等待 mihomo 端口就绪（最多 6 秒）
         var ready = false
-        for (i in 0 until 25) {
+        for (i in 0 until 30) {
             if (MihomoCore.fetchSnapshot(settings.controllerPort).running) {
                 ready = true
                 break
             }
             if (!MihomoCore.isProcessAlive()) {
                 lastError = MihomoCore.readLastLogLine(store) ?: "mihomo 进程异常退出"
-                stopVpn()
+                stopVpnInternal(stopServiceSelf = true)
                 return
             }
             Thread.sleep(200)
         }
         if (!ready) {
             lastError = MihomoCore.readLastLogLine(store) ?: "内核控制端口响应超时"
+            stopVpnInternal(stopServiceSelf = true)
+            return
         }
 
         val builder = Builder()
@@ -94,13 +101,11 @@ class FlowVpnService : VpnService() {
             builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", settings.mixedPort))
         }
 
-        // 必须排除自身：让 mihomo 发出的上行连接直接走物理网卡，避免流量回环死循环
         try {
             builder.addDisallowedApplication(packageName)
         } catch (_: Exception) {
         }
 
-        // 系统底层真·应用排除
         for (pkg in settings.excludedPackages) {
             try {
                 builder.addDisallowedApplication(pkg)
@@ -108,20 +113,14 @@ class FlowVpnService : VpnService() {
             }
         }
 
-        try {
-            TProxyService.TProxyStopService()
-        } catch (_: Exception) {
-        }
-        vpnInterface?.close()
         val pfd = builder.establish()
         if (pfd == null) {
             lastError = "创建系统 VPN 接口失败，请重新授予 VPN 权限"
-            stopVpn()
+            stopVpnInternal(stopServiceSelf = true)
             return
         }
         vpnInterface = pfd
 
-        // 生成 hev-socks5-tunnel 配置文件并启动 TUN -> SOCKS5 转发
         val tproxyCfg = File(store.coreWorkDir, "tproxy.yaml")
         tproxyCfg.writeText(
             """
@@ -138,16 +137,20 @@ class FlowVpnService : VpnService() {
         try {
             TProxyService.TProxyStartService(tproxyCfg.absolutePath, pfd.fd)
             isRunning = true
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIF_ID, buildNotification("FlowProxy 代理服务运行中"))
         } catch (e: Exception) {
             lastError = "启动 TUN 转发失败: ${e.message}"
-            stopVpn()
+            stopVpnInternal(stopServiceSelf = true)
         }
     }
 
-    private fun stopVpn() {
+    private fun stopVpnInternal(stopServiceSelf: Boolean) {
         isRunning = false
         try {
-            TProxyService.TProxyStopService()
+            if (TProxyService.TProxyIsRunning()) {
+                TProxyService.TProxyStopService()
+            }
         } catch (_: Exception) {
         }
         MihomoCore.stop()
@@ -157,17 +160,20 @@ class FlowVpnService : VpnService() {
         } finally {
             vpnInterface = null
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (stopServiceSelf) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     override fun onRevoke() {
-        stopVpn()
+        worker.execute { stopVpnInternal(stopServiceSelf = true) }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopVpn()
+        stopVpnInternal(stopServiceSelf = false)
+        worker.shutdownNow()
         super.onDestroy()
     }
 
