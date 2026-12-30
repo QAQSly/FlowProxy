@@ -4,6 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import com.qaqsly.flowproxy.core.SyncManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
@@ -75,6 +80,81 @@ fun FlowProxyApp(
     var snackbarMsg by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    fun syncFromRawJson(rawJson: String) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val res = SyncManager.applyPayload(rawJson, settings, store)
+                withContext(Dispatchers.Main) {
+                    settings = res.updatedSettings
+                    store.saveSettings(res.updatedSettings)
+                    snackbarMsg = "同步完成：新增 ${res.addedProfiles} 个订阅、${res.addedDomains} 条域名排除"
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    snackbarMsg = "同步失败：${e.message}"
+                }
+            }
+        }
+    }
+
+    fun syncFromLanUrl(url: String) {
+        snackbarMsg = "正在从电脑拉取配置..."
+        scope.launch(Dispatchers.IO) {
+            try {
+                val raw = SyncManager.fetchFromLanUrl(url)
+                val res = SyncManager.applyPayload(raw, settings, store)
+                withContext(Dispatchers.Main) {
+                    settings = res.updatedSettings
+                    store.saveSettings(res.updatedSettings)
+                    snackbarMsg = "扫码同步成功：新增 ${res.addedProfiles} 个订阅、${res.addedDomains} 条域名排除"
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    snackbarMsg = "局域网同步失败：${e.message}"
+                }
+            }
+        }
+    }
+
+    val qrScannerLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val content = result.contents
+        if (!content.isNullOrBlank()) {
+            syncFromLanUrl(content)
+        }
+    }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val json = SyncManager.exportJson(settings)
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) }
+                    withContext(Dispatchers.Main) { snackbarMsg = "配置备份导出成功" }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) { snackbarMsg = "导出失败：${e.message}" }
+                }
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        ?: throw IllegalStateException("无法读取文件")
+                    syncFromRawJson(raw)
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) { snackbarMsg = "导入失败：${e.message}" }
+                }
+            }
+        }
+    }
 
     fun updateSettings(next: AppSettings, reloadCore: Boolean = false) {
         settings = next
@@ -357,6 +437,17 @@ fun FlowProxyApp(
                         updateInfo = updateInfo,
                         updating = updating,
                         onUpdate = { updateSettings(it) },
+                        onScanQrSync = {
+                            val opts = ScanOptions().apply {
+                                setPrompt("扫描电脑端 FlowProxy 同步二维码")
+                                setBeepEnabled(false)
+                                setOrientationLocked(false)
+                            }
+                            qrScannerLauncher.launch(opts)
+                        },
+                        onLanUrlSync = { syncFromLanUrl(it) },
+                        onExportBackup = { exportBackupLauncher.launch("flowproxy-backup.json") },
+                        onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) },
                         onCopyLog = {
                             val text = MihomoCore.readDiagnosticLog(context, store)
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -885,16 +976,64 @@ private fun SettingsScreen(
     updateInfo: AndroidUpdateInfo?,
     updating: Boolean,
     onUpdate: (AppSettings) -> Unit,
+    onScanQrSync: () -> Unit,
+    onLanUrlSync: (String) -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
     onCopyLog: () -> Unit,
     onCheckUpdate: () -> Unit,
     onDownloadUpdate: (String) -> Unit
 ) {
     var ua by remember(settings.userAgent) { mutableStateOf(settings.userAgent) }
+    var lanUrl by remember { mutableStateOf("") }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item {
+            Card(shape = RoundedCornerShape(20.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("跨端同步与配置备份", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "与电脑处于同一 Wi-Fi 时，扫码即可一键同步订阅和域名排除；也可导出/导入 JSON 备份。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(onClick = onScanQrSync, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("扫码同步电脑配置")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = lanUrl,
+                            onValueChange = { lanUrl = it },
+                            placeholder = { Text("或粘贴局域网同步链接 http://...") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilledTonalButton(onClick = {
+                            if (lanUrl.isNotBlank()) {
+                                onLanUrlSync(lanUrl)
+                                lanUrl = ""
+                            }
+                        }) {
+                            Text("拉取")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = onExportBackup, modifier = Modifier.weight(1f)) {
+                            Text("导出备份")
+                        }
+                        OutlinedButton(onClick = onImportBackup, modifier = Modifier.weight(1f)) {
+                            Text("导入备份")
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Card(shape = RoundedCornerShape(20.dp)) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -12,6 +12,10 @@ use crate::platform::{
     is_elevated, list_running_processes, pick_directory, pick_executable_file, pick_mihomo_binary,
     set_system_proxy,
 };
+use crate::sync::{
+    LanSyncSession, export_backup_dialog, import_backup_dialog, merge_payload_into_settings,
+    start_lan_sync_server,
+};
 use crate::tray::{TrayCommand, hide_main_window, start_system_tray};
 use crate::updater::{CURRENT_VERSION, check_for_updates, download_and_schedule_replace};
 use crate::ui::theme::M3Palette;
@@ -53,6 +57,7 @@ pub struct FlowProxyApp {
     pub(crate) sites: Vec<SiteStatus>,
     pub(crate) exit_ip: Option<ExitIpInfo>,
     pub(crate) available_update: Option<UpdateInfo>,
+    pub(crate) lan_sync: Option<LanSyncSession>,
     // 日志页状态
     pub(crate) logs: Vec<LogEntry>,
     pub(crate) log_level_filter: u8, // 0=全部, 1=INFO, 2=WARN, 3=ERROR
@@ -145,6 +150,7 @@ impl FlowProxyApp {
             sites: SiteStatus::default_sites(),
             exit_ip: None,
             available_update: None,
+            lan_sync: None,
             logs: Vec::new(),
             log_level_filter: 0,
             sort_nodes_by_delay: false,
@@ -327,6 +333,102 @@ impl FlowProxyApp {
                     }
                 }
             }
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_lan_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(sess) = self.lan_sync.take() {
+            sess.stop();
+            self.set_toast("已关闭局域网同步服务", false);
+            cx.notify();
+            return;
+        }
+        match start_lan_sync_server(&self.settings) {
+            Ok(sess) => {
+                self.lan_sync = Some(sess);
+                self.set_toast("局域网同步已开启，请用手机端 FlowProxy 扫码", false);
+            }
+            Err(e) => self.set_toast(format!("启动同步服务失败: {}", e), true),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn export_backup(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg.spawn(async move { export_backup_dialog(&settings) }).await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Some(path)) => app.set_toast(format!("配置已导出到 {}", path), false),
+                    Ok(None) => {}
+                    Err(e) => app.set_toast(format!("导出失败: {}", e), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_backup(&mut self, cx: &mut Context<Self>) {
+        let ua = self.settings.user_agent.clone();
+        let verify_tls = self.settings.verify_tls;
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let picked = bg.spawn(async move { import_backup_dialog() }).await;
+            let payload = match picked {
+                Ok(Some(p)) => p,
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.set_toast(format!("{}", e), true);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let (new_subs, added_domains) = this
+                .update(cx, |app, cx| {
+                    let res = merge_payload_into_settings(&mut app.settings, &payload);
+                    app.busy_text = Some("正在同步导入订阅...".to_string());
+                    cx.notify();
+                    res
+                })
+                .unwrap_or_default();
+
+            let downloaded = bg
+                .spawn(async move {
+                    let mut items = Vec::new();
+                    for entry in new_subs {
+                        if let Ok(mut item) =
+                            download_subscription(&entry.name, &entry.url, &ua, verify_tls)
+                        {
+                            item.auto_update_hours = entry.auto_update_hours;
+                            items.push(item);
+                        }
+                    }
+                    items
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                let sub_cnt = downloaded.len();
+                for item in downloaded {
+                    if app.settings.active_profile_id.is_none() {
+                        app.settings.active_profile_id = Some(item.id.clone());
+                    }
+                    app.settings.profiles.push(item);
+                }
+                app.reload_or_save_runtime("配置备份导入完成", cx);
+                app.set_toast(
+                    format!("导入完成：新增 {} 个订阅、{} 条域名排除", sub_cnt, added_domains),
+                    false,
+                );
+                cx.notify();
+            });
         })
         .detach();
     }

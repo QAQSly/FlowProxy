@@ -207,6 +207,150 @@ impl FlowProxyApp {
                             ),
                     ),
             )
+            // 跨端同步与配置备份（局域网扫码 + 本地 JSON 导入/导出）
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child("跨端同步与配置备份"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("同 Wi-Fi 下手机扫码一键同步订阅与域名排除，或导出/导入 JSON 备份"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                m3_button(
+                                    "btn-toggle-lan-sync",
+                                    if self.lan_sync.is_some() {
+                                        "关闭同步二维码"
+                                    } else {
+                                        "生成手机同步二维码"
+                                    },
+                                    Some(IconName::Globe),
+                                    if self.lan_sync.is_some() {
+                                        M3ButtonStyle::Danger
+                                    } else {
+                                        M3ButtonStyle::Filled
+                                    },
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_lan_sync(cx);
+                                })),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-export-backup",
+                                    "导出配置备份",
+                                    Some(IconName::Download),
+                                    M3ButtonStyle::Tonal,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_backup(cx);
+                                })),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-import-backup",
+                                    "导入配置备份",
+                                    Some(IconName::Folder),
+                                    M3ButtonStyle::Outlined,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_backup(cx);
+                                })),
+                            ),
+                    )
+                    .when_some(self.lan_sync.clone(), |el, sess| {
+                        let w = sess.qr_width;
+                        let cell_px = if w > 0 { (180.0 / w as f32).clamp(3.0, 6.0) } else { 4.0 };
+                        let white = gpui_kit::rgb(0xFFFFFF);
+                        let black = gpui_kit::rgb(0x111111);
+                        el.child(
+                            div()
+                                .rounded(px(16.))
+                                .bg(p.surface_container_low)
+                                .p(px(16.))
+                                .flex()
+                                .items_center()
+                                .gap(px(18.))
+                                .child(
+                                    div()
+                                        .p(px(10.))
+                                        .rounded(px(12.))
+                                        .bg(white)
+                                        .flex()
+                                        .flex_col()
+                                        .children((0..w).map(|y| {
+                                            div().flex().flex_row().children((0..w).map(|x| {
+                                                let dark = sess.qr_cells[y * w + x];
+                                                div()
+                                                    .w(px(cell_px))
+                                                    .h(px(cell_px))
+                                                    .bg(if dark { black } else { white })
+                                            }))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.on_surface)
+                                                .child("请使用手机端 FlowProxy 扫描左侧二维码"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(p.on_surface_variant)
+                                                .child("仅限同一局域网 Wi-Fi，带一次性安全口令，5 分钟后自动关闭"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(p.primary)
+                                                .truncate()
+                                                .child(sess.url.clone()),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
             // 关于与自动更新
             .child(
                 m3_card(p)

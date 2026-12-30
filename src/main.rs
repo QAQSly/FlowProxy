@@ -4,6 +4,7 @@ mod config;
 mod mihomo;
 mod model;
 mod platform;
+mod sync;
 mod tray;
 mod ui;
 mod updater;

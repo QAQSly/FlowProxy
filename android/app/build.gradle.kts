@@ -12,8 +12,8 @@ android {
         applicationId = "com.qaqsly.flowproxy"
         minSdk = 29
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.4.5"
+        versionCode = 7
+        versionName = "0.5.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -79,4 +79,5 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.json:json:20240303")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }
