@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Downloaded proxy core binaries & archives (downloaded on-demand in Settings)
+/core/
+*.exe
+*.zip
+
+# Local runtime configs & IDE files
+runtime_config.yaml
+settings.json
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

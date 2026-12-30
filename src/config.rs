@@ -1,0 +1,251 @@
+use crate::model::{AppSettings, ExclusionMode, ProfileItem};
+use anyhow::{Context, Result, anyhow};
+use chrono::Local;
+use serde_yaml::{Mapping, Value};
+use std::fs;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+/// 获取 FlowProxy 本地数据目录 (%APPDATA%/FlowProxy)
+pub fn app_data_dir() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("FlowProxy");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::create_dir_all(dir.join("profiles"));
+    let _ = fs::create_dir_all(dir.join("core"));
+    dir
+}
+
+pub fn settings_path() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+pub fn runtime_config_path() -> PathBuf {
+    app_data_dir().join("runtime_config.yaml")
+}
+
+pub fn load_settings() -> AppSettings {
+    let path = settings_path();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+            return parsed;
+        }
+    }
+    AppSettings::default()
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<()> {
+    let path = settings_path();
+    let json = serde_json::to_string_pretty(settings)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+/// 从订阅链接拉取 Clash / mihomo YAML 配置并保存到本地 profiles 目录
+pub fn download_subscription(name: &str, url: &str) -> Result<ProfileItem> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(anyhow!("订阅链接不能为空"));
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("clash-verge/v2.0.0 mihomo/1.19")
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .with_context(|| format!("拉取订阅失败: {}", url))?;
+
+    if !resp.status().is_success() {
+        return Err(anyhow!("订阅服务器返回状态码: {}", resp.status()));
+    }
+
+    let body = resp.text()?;
+    let yaml: Value = serde_yaml::from_str(&body)
+        .with_context(|| "订阅内容不是有效的 Clash YAML 格式（请确认机场提供的是 Clash 订阅链接）")?;
+
+    let node_count = yaml
+        .get("proxies")
+        .and_then(|v| v.as_sequence())
+        .map(|s| s.len())
+        .unwrap_or(0);
+
+    let id = Uuid::new_v4().to_string();
+    let profile_path = app_data_dir().join("profiles").join(format!("{}.yaml", id));
+    fs::write(&profile_path, &body)?;
+
+    let display_name = if name.trim().is_empty() {
+        format!("订阅 {}", Local::now().format("%m-%d %H:%M"))
+    } else {
+        name.trim().to_string()
+    };
+
+    Ok(ProfileItem {
+        id,
+        name: display_name,
+        url: url.to_string(),
+        file_path: profile_path.to_string_lossy().to_string(),
+        updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        node_count,
+    })
+}
+
+/// 更新已有订阅
+pub fn refresh_subscription(profile: &ProfileItem) -> Result<ProfileItem> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("clash-verge/v2.0.0 mihomo/1.19")
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+
+    let resp = client.get(&profile.url).send()?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("更新失败，状态码: {}", resp.status()));
+    }
+    let body = resp.text()?;
+    let yaml: Value = serde_yaml::from_str(&body)
+        .with_context(|| "更新后的内容不是有效的 Clash YAML")?;
+
+    let node_count = yaml
+        .get("proxies")
+        .and_then(|v| v.as_sequence())
+        .map(|s| s.len())
+        .unwrap_or(0);
+
+    fs::write(&profile.file_path, &body)?;
+
+    let mut updated = profile.clone();
+    updated.updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    updated.node_count = node_count;
+    Ok(updated)
+}
+
+/// 将当前激活的订阅 YAML 与 FlowProxy 的核心设置（端口、模式、TUN、应用排除规则）合并，
+/// 输出可供 mihomo 直接加载的 runtime_config.yaml。
+pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
+    let base_yaml = if let Some(active_id) = &settings.active_profile_id {
+        if let Some(profile) = settings.profiles.iter().find(|p| &p.id == active_id) {
+            let content = fs::read_to_string(&profile.file_path)
+                .with_context(|| format!("无法读取订阅文件: {}", profile.file_path))?;
+            serde_yaml::from_str::<Value>(&content).unwrap_or_else(|_| Value::Mapping(Mapping::new()))
+        } else {
+            default_minimal_yaml()
+        }
+    } else {
+        default_minimal_yaml()
+    };
+
+    let mut root = match base_yaml {
+        Value::Mapping(map) => map,
+        _ => Mapping::new(),
+    };
+
+    // 1. 注入基础运行参数
+    root.insert(
+        Value::String("mixed-port".into()),
+        Value::Number((settings.mixed_port as u64).into()),
+    );
+    root.insert(Value::String("allow-lan".into()), Value::Bool(false));
+    root.insert(
+        Value::String("mode".into()),
+        Value::String(settings.proxy_mode.as_mihomo_str().into()),
+    );
+    root.insert(Value::String("log-level".into()), Value::String("info".into()));
+    root.insert(
+        Value::String("external-controller".into()),
+        Value::String(format!("127.0.0.1:{}", settings.controller_port)),
+    );
+    // 关键：必须开启 strict，mihomo 才能在系统代理和 TUN 模式下精确识别进程名与路径
+    root.insert(
+        Value::String("find-process-mode".into()),
+        Value::String("strict".into()),
+    );
+
+    // 2. 注入 TUN 配置
+    let mut tun_map = Mapping::new();
+    tun_map.insert(Value::String("enable".into()), Value::Bool(settings.tun_enabled));
+    tun_map.insert(Value::String("stack".into()), Value::String("mixed".into()));
+    tun_map.insert(Value::String("auto-route".into()), Value::Bool(true));
+    tun_map.insert(Value::String("auto-detect-interface".into()), Value::Bool(true));
+    tun_map.insert(
+        Value::String("dns-hijack".into()),
+        Value::Sequence(vec![
+            Value::String("any:53".into()),
+            Value::String("tcp://any:53".into()),
+        ]),
+    );
+    root.insert(Value::String("tun".into()), Value::Mapping(tun_map));
+
+    // 如果开启 TUN 但原订阅缺少 dns 配置，补一份基础 fake-ip DNS 保证 TUN 正常工作
+    if settings.tun_enabled && !root.contains_key(&Value::String("dns".into())) {
+        let mut dns = Mapping::new();
+        dns.insert(Value::String("enable".into()), Value::Bool(true));
+        dns.insert(Value::String("enhanced-mode".into()), Value::String("fake-ip".into()));
+        dns.insert(
+            Value::String("nameserver".into()),
+            Value::Sequence(vec![
+                Value::String("223.5.5.5".into()),
+                Value::String("119.29.29.29".into()),
+            ]),
+        );
+        root.insert(Value::String("dns".into()), Value::Mapping(dns));
+    }
+
+    // 3. 注入可视化应用排除规则到 rules 最顶部
+    let existing_rules = root
+        .get(&Value::String("rules".into()))
+        .and_then(|v| v.as_sequence())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut merged_rules: Vec<Value> = Vec::new();
+    match settings.exclusion_mode {
+        ExclusionMode::Blacklist => {
+            // 黑名单：勾选的应用强制 DIRECT，放在所有订阅规则之前
+            for rule in settings.app_exclusions.iter().filter(|r| r.enabled) {
+                merged_rules.push(Value::String(rule.to_mihomo_rule("DIRECT")));
+            }
+            merged_rules.extend(existing_rules);
+        }
+        ExclusionMode::Whitelist => {
+            // 白名单：找到第一个非 DIRECT/REJECT 的代理组，仅勾选的应用走该组，其余全部 DIRECT
+            let default_group = find_primary_proxy_group(&root).unwrap_or_else(|| "PROXY".to_string());
+            for rule in settings.app_exclusions.iter().filter(|r| r.enabled) {
+                merged_rules.push(Value::String(rule.to_mihomo_rule(&default_group)));
+            }
+            merged_rules.push(Value::String("MATCH,DIRECT".into()));
+        }
+    }
+
+    root.insert(Value::String("rules".into()), Value::Sequence(merged_rules));
+
+    let out_path = runtime_config_path();
+    let rendered = serde_yaml::to_string(&Value::Mapping(root))?;
+    fs::write(&out_path, rendered)?;
+    Ok(out_path)
+}
+
+fn find_primary_proxy_group(root: &Mapping) -> Option<String> {
+    let groups = root.get(&Value::String("proxy-groups".into()))?.as_sequence()?;
+    for g in groups {
+        if let Some(name) = g.get("name").and_then(|v| v.as_str()) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn default_minimal_yaml() -> Value {
+    let raw = r#"
+proxies: []
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,DIRECT
+"#;
+    serde_yaml::from_str(raw).unwrap_or(Value::Mapping(Mapping::new()))
+}

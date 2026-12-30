@@ -1,0 +1,383 @@
+use crate::config::{app_data_dir, generate_runtime_config};
+use crate::model::{AppSettings, ProxyGroup, ProxyMode, ProxyNode, RuntimeSnapshot};
+use anyhow::{Context, Result, anyhow};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// 管理 mihomo 内核子进程与 External Controller HTTP API
+#[derive(Clone)]
+pub struct MihomoManager {
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl MihomoManager {
+    pub fn new() -> Self {
+        Self {
+            child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// 自动探测 mihomo 可执行文件路径
+    pub fn resolve_binary(settings: &AppSettings) -> Option<PathBuf> {
+        // 1. 用户自定义路径
+        if !settings.mihomo_path.trim().is_empty() {
+            let p = PathBuf::from(settings.mihomo_path.trim());
+            if p.exists() {
+                return Some(p);
+            }
+        }
+
+        // 2. 当前程序同级目录或 core/ 子目录
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for candidate in [
+                    dir.join("mihomo.exe"),
+                    dir.join("mihomo-windows-amd64.exe"),
+                    dir.join("core").join("mihomo.exe"),
+                ] {
+                    if candidate.exists() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+
+        // 3. 当前工作目录
+        for candidate in [
+            PathBuf::from("mihomo.exe"),
+            PathBuf::from("core").join("mihomo.exe"),
+            app_data_dir().join("core").join("mihomo.exe"),
+        ] {
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+
+        None
+    }
+
+    /// 从 GitHub Releases 自动下载并解压最新版 Windows mihomo 内核到 %APPDATA%/FlowProxy/core/mihomo.exe
+    pub fn download_latest_core() -> Result<(PathBuf, String)> {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent("FlowProxy/0.1")
+            .timeout(Duration::from_secs(120))
+            .build()?;
+
+        let rel: Value = client
+            .get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest")
+            .send()
+            .with_context(|| "连接 GitHub Releases 失败（请检查网络）")?
+            .json()?;
+
+        let tag = rel
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("latest")
+            .to_string();
+
+        let assets = rel
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("未找到发布文件列表"))?;
+
+        let chosen = assets
+            .iter()
+            .find(|a| {
+                a.get("name")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|n| {
+                        n.starts_with("mihomo-windows-amd64")
+                            && n.ends_with(".zip")
+                            && !n.contains("go120")
+                            && !n.contains("go122")
+                    })
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    a.get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.starts_with("mihomo-windows-amd64") && n.ends_with(".zip"))
+                })
+            })
+            .ok_or_else(|| anyhow!("未找到 Windows amd64 版本的 mihomo 压缩包"))?;
+
+        let download_url = chosen
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("缺少下载地址"))?;
+
+        let bytes = client
+            .get(download_url)
+            .send()
+            .with_context(|| "下载 mihomo 压缩包失败")?
+            .bytes()?;
+
+        let reader = std::io::Cursor::new(bytes);
+        let mut archive = zip::ZipArchive::new(reader).with_context(|| "解压 mihomo.zip 失败")?;
+
+        let target_path = app_data_dir().join("core").join("mihomo.exe");
+        let mut extracted = false;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            if file.name().to_lowercase().ends_with(".exe") {
+                let mut out = std::fs::File::create(&target_path)?;
+                std::io::copy(&mut file, &mut out)?;
+                extracted = true;
+                break;
+            }
+        }
+
+        if !extracted {
+            return Err(anyhow!("压缩包中未找到 .exe 文件"));
+        }
+
+        Ok((target_path, tag))
+    }
+
+    /// 启动 mihomo 内核
+    pub fn start(&self, settings: &AppSettings) -> Result<()> {
+        self.stop();
+
+        let bin = Self::resolve_binary(settings).ok_or_else(|| {
+            anyhow!(
+                "未找到 mihomo.exe 内核。请将 mihomo.exe 放到 {} 或在「设置」中指定路径",
+                app_data_dir().join("core").display()
+            )
+        })?;
+
+        let config_path = generate_runtime_config(settings)?;
+        let work_dir = app_data_dir();
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-d")
+            .arg(&work_dir)
+            .arg("-f")
+            .arg(&config_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("启动 mihomo 失败: {}", bin.display()))?;
+
+        if let Ok(mut guard) = self.child.lock() {
+            *guard = Some(child);
+        }
+
+        Ok(())
+    }
+
+    /// 停止 mihomo 内核
+    pub fn stop(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    pub fn is_child_running(&self) -> bool {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                return matches!(child.try_wait(), Ok(None));
+            }
+        }
+        false
+    }
+
+    /// 重新生成 runtime_config.yaml 并热重载 mihomo（无需重启进程）
+    pub fn reload_config(&self, settings: &AppSettings) -> Result<()> {
+        let config_path = generate_runtime_config(settings)?;
+        let url = format!(
+            "http://127.0.0.1:{}/configs?force=true",
+            settings.controller_port
+        );
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+
+        let body = serde_json::json!({
+            "path": config_path.to_string_lossy().to_string()
+        });
+
+        let resp = client.put(&url).json(&body).send()?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("热重载失败，状态码: {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// 切换运行模式 (rule / global / direct)
+    pub fn set_mode(controller_port: u16, mode: ProxyMode) -> Result<()> {
+        let url = format!("http://127.0.0.1:{}/configs", controller_port);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let body = serde_json::json!({ "mode": mode.as_mihomo_str() });
+        let resp = client.patch(&url).json(&body).send()?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("切换模式失败: {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// 切换指定代理组的当前节点
+    pub fn select_proxy(controller_port: u16, group: &str, proxy_name: &str) -> Result<()> {
+        let encoded_group = urlencoding::encode(group);
+        let url = format!(
+            "http://127.0.0.1:{}/proxies/{}",
+            controller_port, encoded_group
+        );
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let body = serde_json::json!({ "name": proxy_name });
+        let resp = client.put(&url).json(&body).send()?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("切换节点失败: {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// 测试单个节点的延迟（毫秒）
+    pub fn test_node_delay(controller_port: u16, proxy_name: &str) -> Result<u32> {
+        let encoded = urlencoding::encode(proxy_name);
+        let url = format!(
+            "http://127.0.0.1:{}/proxies/{}/delay?timeout=5000&url=http://www.gstatic.com/generate_204",
+            controller_port, encoded
+        );
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .build()?;
+        let resp = client.get(&url).send()?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("测速超时或失败"));
+        }
+        let json: Value = resp.json()?;
+        let delay = json
+            .get("delay")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| anyhow!("无效测速响应"))?;
+        Ok(delay as u32)
+    }
+
+    /// 拉取当前内核状态、版本、所有代理组和节点信息
+    pub fn fetch_snapshot(controller_port: u16) -> RuntimeSnapshot {
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return RuntimeSnapshot {
+                    last_error: Some(e.to_string()),
+                    ..Default::default()
+                };
+            }
+        };
+
+        let ver_url = format!("http://127.0.0.1:{}/version", controller_port);
+        let version = match client.get(&ver_url).send() {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<Value>()
+                .ok()
+                .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| "mihomo".to_string()),
+            _ => {
+                return RuntimeSnapshot {
+                    core_running: false,
+                    ..Default::default()
+                };
+            }
+        };
+
+        let proxies_url = format!("http://127.0.0.1:{}/proxies", controller_port);
+        let mut groups = Vec::new();
+        let mut nodes = HashMap::new();
+
+        if let Ok(resp) = client.get(&proxies_url).send() {
+            if let Ok(json) = resp.json::<Value>() {
+                if let Some(map) = json.get("proxies").and_then(|v| v.as_object()) {
+                    for (name, item) in map {
+                        let ptype = item
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown")
+                            .to_string();
+
+                        let delay_ms = item
+                            .get("history")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|entry| entry.get("delay"))
+                            .and_then(|d| d.as_u64())
+                            .and_then(|d| if d > 0 { Some(d as u32) } else { None });
+
+                        nodes.insert(
+                            name.clone(),
+                            ProxyNode {
+                                name: name.clone(),
+                                node_type: ptype.clone(),
+                                delay_ms,
+                            },
+                        );
+
+                        if let Some(all_arr) = item.get("all").and_then(|v| v.as_array()) {
+                            if name != "GLOBAL" {
+                                let all = all_arr
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect();
+                                let now = item
+                                    .get("now")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                groups.push(ProxyGroup {
+                                    name: name.clone(),
+                                    group_type: ptype,
+                                    now,
+                                    all,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        groups.sort_by(|a, b| a.name.cmp(&b.name));
+
+        RuntimeSnapshot {
+            core_running: true,
+            core_version: version,
+            groups,
+            nodes,
+            up_bytes_per_sec: 0,
+            down_bytes_per_sec: 0,
+            last_error: None,
+        }
+    }
+}
+
+impl Drop for MihomoManager {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

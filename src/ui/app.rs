@@ -1,0 +1,2266 @@
+use crate::config::{
+    app_data_dir, download_subscription, generate_runtime_config, load_settings,
+    refresh_subscription, save_settings,
+};
+use crate::mihomo::MihomoManager;
+use crate::model::{
+    AppExclusionRule, AppRuleKind, AppSettings, ExclusionMode, ProxyMode, RunningProcess,
+    RuntimeSnapshot, SeedColor,
+};
+use crate::platform::{
+    is_elevated, list_running_processes, pick_directory, pick_executable_file, pick_mihomo_binary,
+    set_system_proxy,
+};
+use crate::ui::theme::M3Palette;
+use crate::ui::widgets::{M3ButtonStyle, delay_colors, m3_badge, m3_button, m3_card, m3_switch, m3_tonal_card, nav_rail_item};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::prelude::*;
+use gpui_kit::{Context, Entity, SharedString, Window, div, px};
+use std::collections::HashSet;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NavPage {
+    Dashboard,
+    Proxies,
+    AppRules,
+    Profiles,
+    Settings,
+}
+
+pub struct FlowProxyApp {
+    page: NavPage,
+    settings: AppSettings,
+    mihomo: MihomoManager,
+    snapshot: RuntimeSnapshot,
+    selected_group: Option<String>,
+    running_processes: Vec<RunningProcess>,
+    show_process_picker: bool,
+    is_admin: bool,
+    status_toast: Option<(String, bool)>, // (message, is_error)
+    busy_text: Option<String>,
+
+    // gpui-kit Input entities
+    sub_name_input: Entity<InputState>,
+    sub_url_input: Entity<InputState>,
+    manual_app_input: Entity<InputState>,
+    proc_search_input: Entity<InputState>,
+}
+
+impl FlowProxyApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = load_settings();
+        let mihomo = MihomoManager::new();
+        let is_admin = is_elevated();
+
+        // 同步 gpui-component 的明暗主题，保证 Input 光标与文字对比度正确
+        Self::sync_kit_theme(settings.dark_mode, window, cx);
+
+        let sub_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("订阅名称（可选，如：主用机场）"));
+        let sub_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴 Clash / mihomo 订阅链接 https://..."));
+        let manual_app_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入进程名（如 WeChat.exe 或 steam.exe）"));
+        let proc_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索正在运行的应用或路径..."));
+
+        let mut app = Self {
+            page: NavPage::Dashboard,
+            settings,
+            mihomo,
+            snapshot: RuntimeSnapshot::default(),
+            selected_group: None,
+            running_processes: Vec::new(),
+            show_process_picker: false,
+            is_admin,
+            status_toast: None,
+            busy_text: None,
+            sub_name_input,
+            sub_url_input,
+            manual_app_input,
+            proc_search_input,
+        };
+
+        // 如果系统里已有正在运行的 mihomo 控制器，启动时自动读取一次快照
+        app.refresh_snapshot_async(cx);
+        app
+    }
+
+    fn sync_kit_theme(dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        Theme::change(mode, Some(window), cx);
+    }
+
+    fn palette(&self) -> M3Palette {
+        M3Palette::from_seed(self.settings.seed_color, self.settings.dark_mode)
+    }
+
+    fn persist(&mut self) {
+        if let Err(e) = save_settings(&self.settings) {
+            self.set_toast(format!("保存配置失败: {}", e), true);
+        }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_toast = Some((msg.into(), is_error));
+    }
+
+    fn refresh_snapshot_async(&mut self, cx: &mut Context<Self>) {
+        let port = self.settings.controller_port;
+        cx.spawn(async move |this, cx| {
+            let snap = std::thread::spawn(move || MihomoManager::fetch_snapshot(port))
+                .join()
+                .unwrap_or_default();
+            let _ = this.update(cx, |app, cx| {
+                if app.selected_group.is_none() {
+                    app.selected_group = snap.groups.first().map(|g| g.name.clone());
+                } else if let Some(sel) = &app.selected_group {
+                    if !snap.groups.iter().any(|g| &g.name == sel) {
+                        app.selected_group = snap.groups.first().map(|g| g.name.clone());
+                    }
+                }
+                app.snapshot = snap;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_core(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.core_running || self.mihomo.is_child_running() {
+            // 停止内核时自动关闭系统代理，防止断网
+            if self.settings.system_proxy {
+                let _ = set_system_proxy(false, self.settings.mixed_port, &self.settings.bypass_domains);
+                self.settings.system_proxy = false;
+                self.persist();
+            }
+            self.mihomo.stop();
+            self.snapshot = RuntimeSnapshot::default();
+            self.set_toast("代理内核已停止，系统代理已安全关闭", false);
+            cx.notify();
+        } else {
+            let settings = self.settings.clone();
+            let mihomo = self.mihomo.clone();
+            self.busy_text = Some("正在启动 mihomo 内核...".to_string());
+            cx.notify();
+
+            cx.spawn(async move |this, cx| {
+                let res = std::thread::spawn(move || {
+                    mihomo.start(&settings)?;
+                    std::thread::sleep(std::time::Duration::from_millis(650));
+                    Ok::<RuntimeSnapshot, anyhow::Error>(MihomoManager::fetch_snapshot(
+                        settings.controller_port,
+                    ))
+                })
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("启动线程异常")));
+
+                let _ = this.update(cx, |app, cx| {
+                    app.busy_text = None;
+                    match res {
+                        Ok(snap) => {
+                            if app.selected_group.is_none() {
+                                app.selected_group = snap.groups.first().map(|g| g.name.clone());
+                            }
+                            app.snapshot = snap;
+                            if app.snapshot.core_running {
+                                app.set_toast("mihomo 内核启动成功", false);
+                            } else {
+                                app.set_toast(
+                                    "内核进程已拉起，但尚未响应控制端口，请检查订阅配置或端口占用",
+                                    true,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            app.set_toast(format!("{}", e), true);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn reload_or_save_runtime(&mut self, toast_msg: &'static str, cx: &mut Context<Self>) {
+        self.persist();
+        let settings = self.settings.clone();
+        let mihomo = self.mihomo.clone();
+        let running = self.snapshot.core_running;
+
+        cx.spawn(async move |this, cx| {
+            let res = std::thread::spawn(move || {
+                if running {
+                    mihomo.reload_config(&settings)?;
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    Ok(Some(MihomoManager::fetch_snapshot(settings.controller_port)))
+                } else {
+                    generate_runtime_config(&settings)?;
+                    Ok(None)
+                }
+            })
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("热重载线程异常")));
+
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(Some(snap)) => {
+                        app.snapshot = snap;
+                        app.set_toast(format!("{}（已热重载生效）", toast_msg), false);
+                    }
+                    Ok(None) => {
+                        app.set_toast(format!("{}（启动内核后自动生效）", toast_msg), false);
+                    }
+                    Err(e) => {
+                        app.set_toast(format!("规则应用失败: {}", e), true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_system_proxy(&mut self, cx: &mut Context<Self>) {
+        let next = !self.settings.system_proxy;
+        match set_system_proxy(next, self.settings.mixed_port, &self.settings.bypass_domains) {
+            Ok(()) => {
+                self.settings.system_proxy = next;
+                self.persist();
+                self.set_toast(
+                    if next {
+                        format!("系统代理已开启 (127.0.0.1:{})", self.settings.mixed_port)
+                    } else {
+                        "系统代理已关闭".to_string()
+                    },
+                    false,
+                );
+            }
+            Err(e) => {
+                self.set_toast(format!("设置系统代理失败: {}", e), true);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_tun_mode(&mut self, cx: &mut Context<Self>) {
+        let next = !self.settings.tun_enabled;
+        if next && !self.is_admin {
+            self.set_toast(
+                "TUN 虚拟网卡需要管理员权限，请以「管理员身份运行」本程序后再开启",
+                true,
+            );
+            cx.notify();
+            return;
+        }
+        self.settings.tun_enabled = next;
+        self.reload_or_save_runtime(
+            if next {
+                "TUN 虚拟网卡模式已开启"
+            } else {
+                "TUN 虚拟网卡模式已关闭"
+            },
+            cx,
+        );
+    }
+
+    fn switch_proxy_mode(&mut self, mode: ProxyMode, cx: &mut Context<Self>) {
+        self.settings.proxy_mode = mode;
+        self.persist();
+        let port = self.settings.controller_port;
+        let running = self.snapshot.core_running;
+
+        if running {
+            cx.spawn(async move |this, cx| {
+                let res = std::thread::spawn(move || MihomoManager::set_mode(port, mode))
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("切换模式线程异常")));
+                let _ = this.update(cx, |app, cx| {
+                    match res {
+                        Ok(()) => app.set_toast(format!("已切换至{}", mode.label()), false),
+                        Err(e) => app.set_toast(format!("{}", e), true),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.set_toast(format!("已设为{}", mode.label()), false);
+            cx.notify();
+        }
+    }
+
+    fn select_node(&mut self, group: String, node: String, cx: &mut Context<Self>) {
+        let port = self.settings.controller_port;
+        cx.spawn(async move |this, cx| {
+            let res = std::thread::spawn(move || {
+                MihomoManager::select_proxy(port, &group, &node)?;
+                Ok::<RuntimeSnapshot, anyhow::Error>(MihomoManager::fetch_snapshot(port))
+            })
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("切换节点线程异常")));
+
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(snap) => {
+                        app.snapshot = snap;
+                        app.set_toast("已切换节点", false);
+                    }
+                    Err(e) => app.set_toast(format!("{}", e), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_group_delays(&mut self, group_name: String, cx: &mut Context<Self>) {
+        let port = self.settings.controller_port;
+        let node_names: Vec<String> = self
+            .snapshot
+            .groups
+            .iter()
+            .find(|g| g.name == group_name)
+            .map(|g| g.all.clone())
+            .unwrap_or_default();
+
+        if node_names.is_empty() {
+            return;
+        }
+
+        self.busy_text = Some(format!("正在测速 ({} 个节点)...", node_names.len()));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let snap = std::thread::spawn(move || {
+                // 并发测速（最多 8 个线程）
+                let chunks = node_names.chunks(8);
+                for chunk in chunks {
+                    let mut handles = Vec::new();
+                    for name in chunk {
+                        let n = name.clone();
+                        handles.push(std::thread::spawn(move || {
+                            let _ = MihomoManager::test_node_delay(port, &n);
+                        }));
+                    }
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                }
+                MihomoManager::fetch_snapshot(port)
+            })
+            .join()
+            .unwrap_or_default();
+
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                app.snapshot = snap;
+                app.set_toast("延迟测速完成", false);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_subscription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.sub_name_input.read(cx).value().to_string();
+        let url = self.sub_url_input.read(cx).value().to_string();
+        if url.trim().is_empty() {
+            self.set_toast("请先粘贴订阅链接", true);
+            cx.notify();
+            return;
+        }
+
+        self.busy_text = Some("正在拉取订阅链接...".to_string());
+        self.sub_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.sub_url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = std::thread::spawn(move || download_subscription(&name, &url))
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("下载订阅线程异常")));
+
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                match res {
+                    Ok(item) => {
+                        let id = item.id.clone();
+                        let count = item.node_count;
+                        app.settings.profiles.insert(0, item);
+                        app.settings.active_profile_id = Some(id);
+                        app.reload_or_save_runtime("订阅导入成功", cx);
+                        app.set_toast(format!("订阅导入成功，共解析 {} 个节点", count), false);
+                    }
+                    Err(e) => {
+                        app.set_toast(format!("{}", e), true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn add_app_rule(&mut self, name: String, pattern: String, kind: AppRuleKind, note: String, cx: &mut Context<Self>) {
+        let normalized = pattern.trim().to_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        if self
+            .settings
+            .app_exclusions
+            .iter()
+            .any(|r| r.pattern.to_lowercase() == normalized && r.kind == kind)
+        {
+            self.set_toast(format!("{} 已在排除列表中", pattern), false);
+            cx.notify();
+            return;
+        }
+
+        self.settings.app_exclusions.insert(
+            0,
+            AppExclusionRule {
+                id: Uuid::new_v4().to_string(),
+                name,
+                pattern: pattern.trim().to_string(),
+                kind,
+                enabled: true,
+                note,
+            },
+        );
+        self.reload_or_save_runtime("已添加应用排除规则", cx);
+    }
+
+    fn scan_running_processes(&mut self, cx: &mut Context<Self>) {
+        self.show_process_picker = true;
+        self.busy_text = Some("正在扫描运行中的应用程序...".to_string());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let procs = std::thread::spawn(list_running_processes)
+                .join()
+                .unwrap_or_default();
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                app.running_processes = procs;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_exe_and_add(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = std::thread::spawn(pick_executable_file)
+                .join()
+                .ok()
+                .flatten();
+            if let Some(path) = picked {
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "自定义应用".to_string());
+                let full_path = path.to_string_lossy().to_string();
+                let _ = this.update(cx, |app, cx| {
+                    app.add_app_rule(
+                        name,
+                        full_path,
+                        AppRuleKind::ProcessPath,
+                        "通过文件选择添加".to_string(),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn pick_dir_and_add(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = std::thread::spawn(pick_directory).join().ok().flatten();
+            if let Some(path) = picked {
+                let name = path
+                    .file_name()
+                    .map(|s| format!("目录: {}", s.to_string_lossy()))
+                    .unwrap_or_else(|| "自定义目录".to_string());
+                let full_path = path.to_string_lossy().to_string();
+                let _ = this.update(cx, |app, cx| {
+                    app.add_app_rule(
+                        name,
+                        full_path,
+                        AppRuleKind::Directory,
+                        "排除该目录下所有可执行程序".to_string(),
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn pick_mihomo_path(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = std::thread::spawn(pick_mihomo_binary).join().ok().flatten();
+            if let Some(path) = picked {
+                let path_str = path.to_string_lossy().to_string();
+                let _ = this.update(cx, |app, cx| {
+                    app.settings.mihomo_path = path_str;
+                    app.persist();
+                    app.set_toast("已更新 mihomo 内核路径", false);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn download_mihomo_core(&mut self, cx: &mut Context<Self>) {
+        self.busy_text = Some("正在从 GitHub 下载最新 mihomo 内核...".to_string());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = std::thread::spawn(MihomoManager::download_latest_core)
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("下载内核线程异常")));
+
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                match res {
+                    Ok((path, tag)) => {
+                        app.settings.mihomo_path = path.to_string_lossy().to_string();
+                        app.persist();
+                        app.set_toast(format!("mihomo {} 下载并安装成功", tag), false);
+                    }
+                    Err(e) => {
+                        app.set_toast(format!("下载内核失败: {}", e), true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ==================== 页面渲染 ====================
+
+    fn render_nav_rail(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled_exclusions = self
+            .settings
+            .app_exclusions
+            .iter()
+            .filter(|r| r.enabled)
+            .count();
+        let is_running = self.snapshot.core_running;
+
+        div()
+            .w(px(88.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(p.surface_container_low)
+            .border_r_1()
+            .border_color(p.outline_variant.opacity(0.35))
+            .py(px(20.))
+            .px(px(8.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(14.))
+                    // 品牌标识（M3 FAB 风格图标）
+                    .child(
+                        div()
+                            .size(px(48.))
+                            .rounded(px(16.))
+                            .bg(p.primary_container)
+                            .text_color(p.on_primary_container)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(22.))
+                            .child(IconName::Shield),
+                    )
+                    .child(div().h(px(6.)))
+                    .child(
+                        nav_rail_item(
+                            "nav-dashboard",
+                            "概览",
+                            IconName::LayoutDashboard,
+                            self.page == NavPage::Dashboard,
+                            None,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = NavPage::Dashboard;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        nav_rail_item(
+                            "nav-proxies",
+                            "节点",
+                            IconName::Globe,
+                            self.page == NavPage::Proxies,
+                            None,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = NavPage::Proxies;
+                            this.refresh_snapshot_async(cx);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        nav_rail_item(
+                            "nav-apprules",
+                            "应用排除",
+                            IconName::ShieldCheck,
+                            self.page == NavPage::AppRules,
+                            Some(enabled_exclusions),
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = NavPage::AppRules;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        nav_rail_item(
+                            "nav-profiles",
+                            "订阅",
+                            IconName::Layers,
+                            self.page == NavPage::Profiles,
+                            None,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = NavPage::Profiles;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        nav_rail_item(
+                            "nav-settings",
+                            "设置",
+                            IconName::Settings,
+                            self.page == NavPage::Settings,
+                            None,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = NavPage::Settings;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            // 底部快捷控制：明暗主题 + 内核电源按钮
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .id("quick-theme-toggle")
+                            .cursor_pointer()
+                            .size(px(40.))
+                            .rounded_full()
+                            .bg(p.surface_container_high)
+                            .text_color(p.on_surface_variant)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(16.))
+                            .child(if self.settings.dark_mode {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings.dark_mode = !this.settings.dark_mode;
+                                Self::sync_kit_theme(this.settings.dark_mode, window, cx);
+                                this.persist();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("quick-power-btn")
+                            .cursor_pointer()
+                            .size(px(48.))
+                            .rounded(px(16.))
+                            .bg(if is_running { p.success_container } else { p.primary })
+                            .text_color(if is_running { p.success } else { p.on_primary })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(20.))
+                            .child(IconName::Power)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_core(cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_dashboard(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_running = self.snapshot.core_running;
+        let active_profile_name = self
+            .settings
+            .active_profile_id
+            .as_ref()
+            .and_then(|id| self.settings.profiles.iter().find(|pr| &pr.id == id))
+            .map(|pr| pr.name.clone())
+            .unwrap_or_else(|| "未选择订阅（请前往「订阅」页导入）".to_string());
+
+        let enabled_rules: Vec<&AppExclusionRule> = self
+            .settings
+            .app_exclusions
+            .iter()
+            .filter(|r| r.enabled)
+            .collect();
+
+        let core_found = MihomoManager::resolve_binary(&self.settings).is_some();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            // 顶部 Hero 运行状态卡
+            .child(
+                div()
+                    .rounded(px(24.))
+                    .bg(if is_running {
+                        p.primary_container
+                    } else {
+                        p.surface_container_low
+                    })
+                    .p(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .size(px(10.))
+                                            .rounded_full()
+                                            .bg(if is_running { p.success } else { p.outline }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(if is_running {
+                                                p.on_primary_container
+                                            } else {
+                                                p.on_surface
+                                            })
+                                            .child(if is_running {
+                                                "代理服务运行中"
+                                            } else {
+                                                "代理服务未启动"
+                                            }),
+                                    )
+                                    .when(is_running, |el| {
+                                        el.child(m3_badge(
+                                            self.snapshot.core_version.clone(),
+                                            p.surface_container_lowest.opacity(0.85),
+                                            p.on_surface,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(if is_running {
+                                        p.on_primary_container.opacity(0.85)
+                                    } else {
+                                        p.on_surface_variant
+                                    })
+                                    .child(format!("当前订阅：{}", active_profile_name)),
+                            )
+                            .when(!core_found, |el| {
+                                el.child(
+                                    div()
+                                        .mt(px(4.))
+                                        .text_size(px(12.))
+                                        .text_color(p.error)
+                                        .child("提示：尚未检测到 mihomo.exe，请先前往「设置」指定内核路径"),
+                                )
+                            }),
+                    )
+                    .child(
+                        m3_button(
+                            "dash-toggle-core",
+                            if is_running { "停止服务" } else { "启动服务" },
+                            Some(IconName::Power),
+                            if is_running {
+                                M3ButtonStyle::Danger
+                            } else {
+                                M3ButtonStyle::Filled
+                            },
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_core(cx);
+                        })),
+                    ),
+            )
+            // 系统代理 & TUN 双模式控制卡（两列网格）
+            .child(
+                div()
+                    .flex()
+                    .gap(px(16.))
+                    .child(
+                        m3_card(p)
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .size(px(36.))
+                                                    .rounded(px(12.))
+                                                    .bg(p.secondary_container)
+                                                    .text_color(p.on_secondary_container)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(IconName::Globe),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(16.))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.on_surface)
+                                                    .child("系统代理"),
+                                            ),
+                                    )
+                                    .child(
+                                        m3_switch("switch-sys-proxy", self.settings.system_proxy, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_system_proxy(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.on_surface_variant)
+                                    .child(format!(
+                                        "接管浏览器与遵循系统代理的软件 · 端口 127.0.0.1:{}",
+                                        self.settings.mixed_port
+                                    )),
+                            ),
+                    )
+                    .child(
+                        m3_card(p)
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .size(px(36.))
+                                                    .rounded(px(12.))
+                                                    .bg(p.secondary_container)
+                                                    .text_color(p.on_secondary_container)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(IconName::Cpu),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(16.))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.on_surface)
+                                                    .child("TUN 虚拟网卡"),
+                                            ),
+                                    )
+                                    .child(
+                                        m3_switch("switch-tun", self.settings.tun_enabled, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_tun_mode(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("接管终端、游戏与全机 UDP/TCP 流量"),
+                                    )
+                                    .child(m3_badge(
+                                        if self.is_admin { "已提权" } else { "需管理员" },
+                                        if self.is_admin {
+                                            p.success_container
+                                        } else {
+                                            p.warning_container
+                                        },
+                                        if self.is_admin { p.success } else { p.warning },
+                                    )),
+                            ),
+                    ),
+            )
+            // 代理模式分段选择器（M3 Segmented Control）
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.on_surface)
+                                    .child("出站模式"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.on_surface_variant)
+                                    .child(self.settings.proxy_mode.description()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .p(px(4.))
+                            .rounded_full()
+                            .bg(p.surface_container_low)
+                            .children([ProxyMode::Rule, ProxyMode::Global, ProxyMode::Direct].into_iter().map(
+                                |mode| {
+                                    let active = self.settings.proxy_mode == mode;
+                                    div()
+                                        .id(SharedString::from(format!("mode-{:?}", mode)))
+                                        .cursor_pointer()
+                                        .flex_1()
+                                        .h(px(36.))
+                                        .rounded_full()
+                                        .bg(if active {
+                                            p.secondary_container
+                                        } else {
+                                            p.surface_container_low
+                                        })
+                                        .text_color(if active {
+                                            p.on_secondary_container
+                                        } else {
+                                            p.on_surface_variant
+                                        })
+                                        .text_size(px(13.))
+                                        .font_weight(if active {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.))
+                                        .when(active, |el| el.child(IconName::Check))
+                                        .child(mode.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.switch_proxy_mode(mode, cx);
+                                        }))
+                                },
+                            )),
+                    ),
+            )
+            // 应用排除速览卡
+            .child(
+                m3_tonal_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child("应用排除项"),
+                                    )
+                                    .child(m3_badge(
+                                        format!("{} 条生效", enabled_rules.len()),
+                                        p.primary_container,
+                                        p.on_primary_container,
+                                    )),
+                            )
+                            .child(
+                                m3_button(
+                                    "dash-goto-apprules",
+                                    "管理应用排除",
+                                    Some(IconName::SlidersHorizontal),
+                                    M3ButtonStyle::Tonal,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.page = NavPage::AppRules;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .children(enabled_rules.iter().take(8).map(|r| {
+                                m3_badge(
+                                    format!("{} ({})", r.name, r.pattern),
+                                    p.surface_container_lowest,
+                                    p.on_surface,
+                                )
+                            })),
+                    ),
+            )
+    }
+
+    fn render_proxies(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_group_name = self.selected_group.clone().unwrap_or_default();
+        let active_group = self
+            .snapshot
+            .groups
+            .iter()
+            .find(|g| g.name == selected_group_name);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            // 顶部组选择与测速操作条
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .children(self.snapshot.groups.iter().map(|g| {
+                                let is_sel = g.name == selected_group_name;
+                                let gname = g.name.clone();
+                                div()
+                                    .id(SharedString::from(format!("group-tab-{}", g.name)))
+                                    .cursor_pointer()
+                                    .px(px(16.))
+                                    .py(px(8.))
+                                    .rounded_full()
+                                    .bg(if is_sel {
+                                        p.primary
+                                    } else {
+                                        p.surface_container_low
+                                    })
+                                    .text_color(if is_sel {
+                                        p.on_primary
+                                    } else {
+                                        p.on_surface_variant
+                                    })
+                                    .text_size(px(13.))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .child(g.name.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_group = Some(gname.clone());
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when_some(active_group, |el, grp| {
+                                let gname = grp.name.clone();
+                                el.child(
+                                    m3_button(
+                                        "btn-test-all-delay",
+                                        "一键测速",
+                                        Some(IconName::Zap),
+                                        M3ButtonStyle::Tonal,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.test_group_delays(gname.clone(), cx);
+                                    })),
+                                )
+                            })
+                            .child(
+                                m3_button(
+                                    "btn-refresh-proxies",
+                                    "刷新",
+                                    Some(IconName::RefreshCw),
+                                    M3ButtonStyle::Outlined,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_snapshot_async(cx);
+                                })),
+                            ),
+                    ),
+            )
+            // 节点网格或空状态
+            .child(if !self.snapshot.core_running {
+                m3_tonal_card(p)
+                    .py(px(48.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.on_surface)
+                            .child("代理内核尚未启动"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(p.on_surface_variant)
+                            .child("请先在「概览」页启动 mihomo 内核，节点列表将自动加载"),
+                    )
+                    .into_any_element()
+            } else if let Some(group) = active_group {
+                let gname = group.name.clone();
+                let current_now = group.now.clone();
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(12.))
+                    .children(group.all.iter().enumerate().map(|(idx, node_name)| {
+                        let is_selected = node_name == &current_now;
+                        let node_info = self.snapshot.nodes.get(node_name);
+                        let ptype = node_info
+                            .map(|n| n.node_type.clone())
+                            .unwrap_or_else(|| "Proxy".to_string());
+                        let (delay_text, delay_bg, delay_fg) =
+                            delay_colors(node_info.and_then(|n| n.delay_ms), p);
+                        let g_clone = gname.clone();
+                        let n_clone = node_name.clone();
+
+                        div()
+                            .id(SharedString::from(format!("node-card-{}-{}", idx, node_name)))
+                            .cursor_pointer()
+                            .w(px(268.))
+                            .rounded(px(16.))
+                            .p(px(14.))
+                            .bg(if is_selected {
+                                p.primary_container
+                            } else {
+                                p.surface_container_lowest
+                            })
+                            .border_1()
+                            .border_color(if is_selected {
+                                p.primary
+                            } else {
+                                p.outline_variant.opacity(0.5)
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(if is_selected {
+                                                p.on_primary_container
+                                            } else {
+                                                p.on_surface
+                                            })
+                                            .truncate()
+                                            .child(node_name.clone()),
+                                    )
+                                    .when(is_selected, |el| {
+                                        el.child(
+                                            div()
+                                                .text_color(p.primary)
+                                                .text_size(px(15.))
+                                                .child(IconName::Check),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.on_surface_variant)
+                                            .child(ptype),
+                                    )
+                                    .child(m3_badge(delay_text, delay_bg, delay_fg)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_node(g_clone.clone(), n_clone.clone(), cx);
+                            }))
+                    }))
+                    .into_any_element()
+            } else {
+                m3_tonal_card(p)
+                    .py(px(36.))
+                    .flex()
+                    .justify_center()
+                    .child("当前订阅没有可用的代理组")
+                    .into_any_element()
+            })
+    }
+
+    fn render_app_rules(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let search_kw = self.proc_search_input.read(cx).value().to_lowercase();
+        let existing_patterns: HashSet<String> = self
+            .settings
+            .app_exclusions
+            .iter()
+            .map(|r| r.pattern.to_lowercase())
+            .collect();
+
+        let filtered_procs: Vec<&RunningProcess> = self
+            .running_processes
+            .iter()
+            .filter(|pr| {
+                if search_kw.is_empty() {
+                    true
+                } else {
+                    pr.name.to_lowercase().contains(&search_kw)
+                        || pr.path.to_lowercase().contains(&search_kw)
+                }
+            })
+            .take(40)
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            // 顶部模式切换 + 核心说明卡
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child("按应用程序分流控制（支持系统代理 & TUN 模式）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("自动注入 find-process-mode: strict 与 PROCESS 规则至配置顶部，修改后自动热重载"),
+                                    ),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-apply-rules-now",
+                                    "立即热重载",
+                                    Some(IconName::RefreshCw),
+                                    M3ButtonStyle::Filled,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reload_or_save_runtime("应用排除规则已刷新", cx);
+                                })),
+                            ),
+                    )
+                    // 黑名单 / 白名单分段按钮
+                    .child(
+                        [
+                            (ExclusionMode::Blacklist, "黑名单模式（排除以下应用直连）"),
+                            (ExclusionMode::Whitelist, "白名单模式（仅以下应用走代理）"),
+                        ]
+                        .into_iter()
+                        .fold(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .p(px(4.))
+                                .rounded_full()
+                                .bg(p.surface_container_low),
+                            |row, (mode, title)| {
+                                let active = self.settings.exclusion_mode == mode;
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!("exmode-{:?}", mode)))
+                                        .cursor_pointer()
+                                        .flex_1()
+                                        .h(px(34.))
+                                        .rounded_full()
+                                        .bg(if active {
+                                            p.secondary_container
+                                        } else {
+                                            p.surface_container_low
+                                        })
+                                        .text_color(if active {
+                                            p.on_secondary_container
+                                        } else {
+                                            p.on_surface_variant
+                                        })
+                                        .text_size(px(12.))
+                                        .font_weight(if active {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.))
+                                        .when(active, |el| el.child(IconName::Check))
+                                        .child(title)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.exclusion_mode = mode;
+                                            this.reload_or_save_runtime("已切换应用分流模式", cx);
+                                        })),
+                                )
+                            },
+                        ),
+                    ),
+            )
+            // 添加应用操作栏（扫描运行中进程 / 选 .exe / 选目录 / 手动输入）
+            .child(
+                m3_tonal_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                m3_button(
+                                    "btn-scan-procs",
+                                    if self.show_process_picker {
+                                        "刷新运行中进程"
+                                    } else {
+                                        "从运行中进程添加"
+                                    },
+                                    Some(IconName::Activity),
+                                    M3ButtonStyle::Filled,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.scan_running_processes(cx);
+                                })),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-pick-exe",
+                                    "选择 .exe 程序",
+                                    Some(IconName::File),
+                                    M3ButtonStyle::Tonal,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_exe_and_add(cx);
+                                })),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-pick-dir",
+                                    "排除整个目录",
+                                    Some(IconName::Folder),
+                                    M3ButtonStyle::Tonal,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_dir_and_add(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.manual_app_input).cleanable(true)),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-add-manual-app",
+                                    "手动添加进程名",
+                                    Some(IconName::Plus),
+                                    M3ButtonStyle::Outlined,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let val = this.manual_app_input.read(cx).value().to_string();
+                                    if !val.trim().is_empty() {
+                                        this.manual_app_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.add_app_rule(
+                                            val.trim().to_string(),
+                                            val.trim().to_string(),
+                                            AppRuleKind::ProcessName,
+                                            "手动添加".to_string(),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            ),
+                    ),
+            )
+            // 可折叠：正在运行的进程选择器
+            .when(self.show_process_picker, |el| {
+                el.child(
+                    m3_card(p)
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.on_surface)
+                                        .child(format!(
+                                            "正在运行的进程（显示 {} / {}）",
+                                            filtered_procs.len(),
+                                            self.running_processes.len()
+                                        )),
+                                )
+                                .child(
+                                    m3_button(
+                                        "btn-close-proc-picker",
+                                        "收起",
+                                        None,
+                                        M3ButtonStyle::Outlined,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_process_picker = false;
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .child(Input::new(&self.proc_search_input).cleanable(true))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .max_h(px(280.))
+                                .id("proc-picker-scroll")
+                                .overflow_y_scroll()
+                                .children(filtered_procs.into_iter().enumerate().map(|(i, proc_)| {
+                                    let added = existing_patterns.contains(&proc_.name.to_lowercase());
+                                    let pname = proc_.name.clone();
+                                    let ppath = proc_.path.clone();
+
+                                    div()
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .rounded(px(12.))
+                                        .bg(p.surface_container_low)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(p.on_surface)
+                                                        .child(proc_.name.clone()),
+                                                )
+                                                .when(!proc_.path.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(p.on_surface_variant)
+                                                            .truncate()
+                                                            .child(proc_.path.clone()),
+                                                    )
+                                                }),
+                                        )
+                                        .child(if added {
+                                            m3_badge("已添加", p.success_container, p.success)
+                                                .into_any_element()
+                                        } else {
+                                            m3_button(
+                                                SharedString::from(format!("add-proc-{}-{}", i, proc_.pid)),
+                                                "排除",
+                                                Some(IconName::Plus),
+                                                M3ButtonStyle::Tonal,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.add_app_rule(
+                                                    pname.clone(),
+                                                    pname.clone(),
+                                                    AppRuleKind::ProcessName,
+                                                    ppath.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .into_any_element()
+                                        })
+                                })),
+                        ),
+                )
+            })
+            // 已配置的应用排除规则列表
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .children(self.settings.app_exclusions.iter().map(|rule| {
+                        let rid_toggle = rule.id.clone();
+                        let rid_del = rule.id.clone();
+                        let preview = rule.to_mihomo_rule(
+                            if self.settings.exclusion_mode == ExclusionMode::Blacklist {
+                                "DIRECT"
+                            } else {
+                                "PROXY"
+                            },
+                        );
+
+                        m3_card(p)
+                            .py(px(14.))
+                            .px(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.on_surface)
+                                                    .child(rule.name.clone()),
+                                            )
+                                            .child(m3_badge(
+                                                rule.kind.label(),
+                                                p.secondary_container,
+                                                p.on_secondary_container,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.on_surface_variant)
+                                            .truncate()
+                                            .child(preview),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .child(
+                                        m3_switch(
+                                            SharedString::from(format!("sw-rule-{}", rule.id)),
+                                            rule.enabled,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(item) = this
+                                                .settings
+                                                .app_exclusions
+                                                .iter_mut()
+                                                .find(|r| r.id == rid_toggle)
+                                            {
+                                                item.enabled = !item.enabled;
+                                            }
+                                            this.reload_or_save_runtime("已更新应用排除状态", cx);
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("del-rule-{}", rule.id)))
+                                            .cursor_pointer()
+                                            .size(px(34.))
+                                            .rounded_full()
+                                            .bg(p.surface_container_low)
+                                            .text_color(p.error)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(IconName::Trash)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings
+                                                    .app_exclusions
+                                                    .retain(|r| r.id != rid_del);
+                                                this.reload_or_save_runtime("已移除应用排除规则", cx);
+                                            })),
+                                    ),
+                            )
+                    })),
+            )
+    }
+
+    fn render_profiles(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            // 添加订阅卡
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.on_surface)
+                            .child("导入订阅链接"),
+                    )
+                    .child(Input::new(&self.sub_name_input).cleanable(true))
+                    .child(Input::new(&self.sub_url_input).cleanable(true))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                m3_button(
+                                    "btn-import-sub",
+                                    "下载并启用订阅",
+                                    Some(IconName::Plus),
+                                    M3ButtonStyle::Filled,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_subscription(window, cx);
+                                })),
+                            ),
+                    ),
+            )
+            // 订阅列表
+            .child(if self.settings.profiles.is_empty() {
+                m3_tonal_card(p)
+                    .py(px(40.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(p.on_surface)
+                            .child("暂无已导入的订阅"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.on_surface_variant)
+                            .child("把你的 Clash / FlClash 订阅链接粘贴到上方即可导入"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .children(self.settings.profiles.iter().map(|prof| {
+                        let is_active = self.settings.active_profile_id.as_deref() == Some(&prof.id);
+                        let pid_use = prof.id.clone();
+                        let pid_del = prof.id.clone();
+                        let prof_refresh = prof.clone();
+
+                        div()
+                            .rounded(px(20.))
+                            .p(px(18.))
+                            .bg(if is_active {
+                                p.primary_container
+                            } else {
+                                p.surface_container_lowest
+                            })
+                            .border_1()
+                            .border_color(if is_active {
+                                p.primary
+                            } else {
+                                p.outline_variant.opacity(0.5)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(if is_active {
+                                                        p.on_primary_container
+                                                    } else {
+                                                        p.on_surface
+                                                    })
+                                                    .child(prof.name.clone()),
+                                            )
+                                            .when(is_active, |el| {
+                                                el.child(m3_badge("当前使用", p.primary, p.on_primary))
+                                            })
+                                            .child(m3_badge(
+                                                format!("{} 节点", prof.node_count),
+                                                p.surface_container_lowest.opacity(0.85),
+                                                p.on_surface,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.on_surface_variant)
+                                            .truncate()
+                                            .child(format!("更新于 {} · {}", prof.updated_at, prof.url)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when(!is_active, |el| {
+                                        el.child(
+                                            m3_button(
+                                                SharedString::from(format!("use-prof-{}", prof.id)),
+                                                "启用",
+                                                Some(IconName::Check),
+                                                M3ButtonStyle::Filled,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.active_profile_id = Some(pid_use.clone());
+                                                this.reload_or_save_runtime("已切换订阅配置", cx);
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        m3_button(
+                                            SharedString::from(format!("upd-prof-{}", prof.id)),
+                                            "更新",
+                                            Some(IconName::RefreshCw),
+                                            M3ButtonStyle::Tonal,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let pr = prof_refresh.clone();
+                                            this.busy_text = Some(format!("正在更新 {}...", pr.name));
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                let res = std::thread::spawn(move || {
+                                                    refresh_subscription(&pr)
+                                                })
+                                                .join()
+                                                .unwrap_or_else(|_| Err(anyhow::anyhow!("更新线程异常")));
+                                                let _ = this.update(cx, |app, cx| {
+                                                    app.busy_text = None;
+                                                    match res {
+                                                        Ok(updated) => {
+                                                            if let Some(slot) = app
+                                                                .settings
+                                                                .profiles
+                                                                .iter_mut()
+                                                                .find(|x| x.id == updated.id)
+                                                            {
+                                                                *slot = updated;
+                                                            }
+                                                            app.reload_or_save_runtime("订阅更新成功", cx);
+                                                        }
+                                                        Err(e) => app.set_toast(format!("{}", e), true),
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("del-prof-{}", prof.id)))
+                                            .cursor_pointer()
+                                            .size(px(36.))
+                                            .rounded_full()
+                                            .bg(p.surface_container_lowest)
+                                            .text_color(p.error)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(IconName::Trash)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.profiles.retain(|x| x.id != pid_del);
+                                                if this.settings.active_profile_id.as_deref()
+                                                    == Some(pid_del.as_str())
+                                                {
+                                                    this.settings.active_profile_id = this
+                                                        .settings
+                                                        .profiles
+                                                        .first()
+                                                        .map(|x| x.id.clone());
+                                                }
+                                                this.persist();
+                                                this.set_toast("已删除订阅", false);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                    }))
+                    .into_any_element()
+            })
+    }
+
+    fn render_settings(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let resolved_core = MihomoManager::resolve_binary(&self.settings);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            // 外观与 Material Design 3 动态主题
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.on_surface)
+                            .child("Material Design 3 外观与动态取色"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .text_color(p.on_surface)
+                                            .child("深色模式"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("在浅色与深色 M3 Tonal Surface 之间切换"),
+                                    ),
+                            )
+                            .child(
+                                m3_switch("set-dark-mode", self.settings.dark_mode, p).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.settings.dark_mode = !this.settings.dark_mode;
+                                        Self::sync_kit_theme(this.settings.dark_mode, window, cx);
+                                        this.persist();
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(p.on_surface_variant)
+                                    .child("主题种子色 (Dynamic Color Seed)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(10.))
+                                    .children(SeedColor::all().iter().copied().map(|seed| {
+                                        let active = self.settings.seed_color == seed;
+                                        let swatch = M3Palette::seed_preview_color(seed);
+                                        div()
+                                            .id(SharedString::from(format!("seed-{:?}", seed)))
+                                            .cursor_pointer()
+                                            .px(px(14.))
+                                            .py(px(8.))
+                                            .rounded_full()
+                                            .bg(if active {
+                                                p.secondary_container
+                                            } else {
+                                                p.surface_container_low
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                p.primary
+                                            } else {
+                                                p.outline_variant.opacity(0.4)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(div().size(px(14.)).rounded_full().bg(swatch))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(p.on_surface)
+                                                    .child(seed.label()),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.seed_color = seed;
+                                                this.persist();
+                                                cx.notify();
+                                            }))
+                                    })),
+                            ),
+                    ),
+            )
+            // 内核路径配置
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.on_surface)
+                                    .child("mihomo 代理内核"),
+                            )
+                            .child(m3_badge(
+                                if resolved_core.is_some() {
+                                    "已就绪"
+                                } else {
+                                    "未找到内核"
+                                },
+                                if resolved_core.is_some() {
+                                    p.success_container
+                                } else {
+                                    p.error_container
+                                },
+                                if resolved_core.is_some() {
+                                    p.success
+                                } else {
+                                    p.error
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.on_surface_variant)
+                            .child(match resolved_core {
+                                Some(path) => format!("当前内核路径：{}", path.display()),
+                                None => format!(
+                                    "请将 mihomo.exe 放到 {} 或点击下方按钮手动指定",
+                                    app_data_dir().join("core").display()
+                                ),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                m3_button(
+                                    "btn-download-mihomo",
+                                    "一键下载 / 更新内核",
+                                    Some(IconName::Download),
+                                    M3ButtonStyle::Filled,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.download_mihomo_core(cx);
+                                })),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-pick-mihomo",
+                                    "手动选择 mihomo.exe",
+                                    Some(IconName::Folder),
+                                    M3ButtonStyle::Tonal,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_mihomo_path(cx);
+                                })),
+                            ),
+                    ),
+            )
+            // 端口与数据目录信息
+            .child(
+                m3_tonal_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.on_surface)
+                            .child("网络与配置目录"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.on_surface_variant)
+                            .child(format!(
+                                "混合代理端口：{}  ·  控制 API 端口：{}",
+                                self.settings.mixed_port, self.settings.controller_port
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.on_surface_variant)
+                            .child(format!("数据目录：{}", app_data_dir().display())),
+                    ),
+            )
+    }
+}
+
+impl Render for FlowProxyApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let page_title = match self.page {
+            NavPage::Dashboard => "概览",
+            NavPage::Proxies => "节点选择",
+            NavPage::AppRules => "应用排除",
+            NavPage::Profiles => "订阅管理",
+            NavPage::Settings => "设置",
+        };
+
+        div()
+            .size_full()
+            .bg(p.surface)
+            .text_color(p.on_surface)
+            .flex()
+            .flex_row()
+            // 左侧 Material 3 Navigation Rail
+            .child(self.render_nav_rail(&p, cx))
+            // 右侧主内容区
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    // 顶部简洁页眉 + 状态提示条
+                    .child(
+                        div()
+                            .px(px(28.))
+                            .pt(px(22.))
+                            .pb(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .text_size(px(24.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child(page_title),
+                                    )
+                                    .when_some(self.busy_text.clone(), |el, txt| {
+                                        el.child(m3_badge(
+                                            txt,
+                                            p.secondary_container,
+                                            p.on_secondary_container,
+                                        ))
+                                    }),
+                            )
+                            .when_some(self.status_toast.clone(), |el, (msg, is_err)| {
+                                el.child(
+                                    div()
+                                        .id("status-toast")
+                                        .cursor_pointer()
+                                        .px(px(14.))
+                                        .py(px(6.))
+                                        .rounded_full()
+                                        .bg(if is_err {
+                                            p.error_container
+                                        } else {
+                                            p.success_container
+                                        })
+                                        .text_color(if is_err { p.error } else { p.success })
+                                        .text_size(px(12.))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(msg)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.status_toast = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    // 可滚动页面主体
+                    .child(
+                        div()
+                            .id("main-content-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .px(px(28.))
+                            .pb(px(28.))
+                            .child(match self.page {
+                                NavPage::Dashboard => {
+                                    self.render_dashboard(&p, cx).into_any_element()
+                                }
+                                NavPage::Proxies => self.render_proxies(&p, cx).into_any_element(),
+                                NavPage::AppRules => {
+                                    self.render_app_rules(&p, cx).into_any_element()
+                                }
+                                NavPage::Profiles => {
+                                    self.render_profiles(&p, cx).into_any_element()
+                                }
+                                NavPage::Settings => {
+                                    self.render_settings(&p, cx).into_any_element()
+                                }
+                            }),
+                    ),
+            )
+    }
+}

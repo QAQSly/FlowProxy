@@ -1,0 +1,124 @@
+use crate::model::RunningProcess;
+use anyhow::Result;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+/// 枚举当前系统中正在运行的用户态进程（按进程名去重并排序）
+pub fn list_running_processes() -> Vec<RunningProcess> {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+
+    let mut unique: BTreeMap<String, RunningProcess> = BTreeMap::new();
+    for (pid, proc_) in sys.processes() {
+        let name = proc_.name().to_string_lossy().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        // 过滤掉明显的 Windows 底层系统进程，让列表更清爽
+        if matches!(
+            lower.as_str(),
+            "system"
+                | "registry"
+                | "smss.exe"
+                | "csrss.exe"
+                | "wininit.exe"
+                | "services.exe"
+                | "lsass.exe"
+                | "svchost.exe"
+                | "fontdrvhost.exe"
+                | "dwm.exe"
+                | "conhost.exe"
+                | "memory compression"
+                | "idle"
+        ) {
+            continue;
+        }
+
+        let path = proc_
+            .exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        unique.entry(lower).or_insert_with(|| RunningProcess {
+            name,
+            path,
+            pid: pid.as_u32(),
+        });
+    }
+
+    unique.into_values().collect()
+}
+
+/// 打开原生文件选择器，选择 .exe 程序
+pub fn pick_executable_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("选择要排除的应用程序 (.exe)")
+        .add_filter("可执行程序", &["exe"])
+        .pick_file()
+}
+
+/// 打开原生文件夹选择器，排除整个目录下的所有应用
+pub fn pick_directory() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("选择要排除的应用目录（如游戏目录）")
+        .pick_folder()
+}
+
+/// 打开原生文件选择器，选择 mihomo 内核可执行文件
+pub fn pick_mihomo_binary() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("选择 mihomo 内核文件 (mihomo.exe)")
+        .add_filter("mihomo 内核", &["exe"])
+        .pick_file()
+}
+
+/// 检测当前进程是否拥有管理员权限（TUN 模式需要）
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    use std::process::Command;
+    // `net session` 在非管理员下一定返回非 0，简单无额外 Win32 FFI 依赖
+    Command::new("net")
+        .arg("session")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    false
+}
+
+/// 开启或关闭 Windows 系统代理
+#[cfg(windows)]
+pub fn set_system_proxy(enable: bool, port: u16, bypass: &str) -> Result<()> {
+    use winreg::RegKey;
+    use winreg::enums::*;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu.create_subkey(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+    )?;
+
+    if enable {
+        let server = format!("127.0.0.1:{}", port);
+        key.set_value("ProxyEnable", &1u32)?;
+        key.set_value("ProxyServer", &server)?;
+        key.set_value("ProxyOverride", &bypass)?;
+    } else {
+        key.set_value("ProxyEnable", &0u32)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_system_proxy(_enable: bool, _port: u16, _bypass: &str) -> Result<()> {
+    Ok(())
+}
