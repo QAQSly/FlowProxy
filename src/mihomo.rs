@@ -19,16 +19,39 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 #[cfg(all(feature = "embed-core", target_os = "windows"))]
 const EMBEDDED_MIHOMO: &[u8] = include_bytes!("../core/mihomo.exe");
 
+struct ManagedChild {
+    child: Mutex<Option<Child>>,
+}
+
+impl ManagedChild {
+    fn stop(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// 管理 mihomo 内核子进程与 External Controller HTTP API
 #[derive(Clone)]
 pub struct MihomoManager {
-    child: Arc<Mutex<Option<Child>>>,
+    inner: Arc<ManagedChild>,
 }
 
 impl MihomoManager {
     pub fn new() -> Self {
         Self {
-            child: Arc::new(Mutex::new(None)),
+            inner: Arc::new(ManagedChild {
+                child: Mutex::new(None),
+            }),
         }
     }
 
@@ -245,7 +268,7 @@ impl MihomoManager {
             .spawn()
             .with_context(|| format!("启动 mihomo 失败: {}", bin.display()))?;
 
-        if let Ok(mut guard) = self.child.lock() {
+        if let Ok(mut guard) = self.inner.child.lock() {
             *guard = Some(child);
         }
 
@@ -254,16 +277,11 @@ impl MihomoManager {
 
     /// 停止 mihomo 内核
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        self.inner.stop();
     }
 
     pub fn is_child_running(&self) -> bool {
-        if let Ok(mut guard) = self.child.lock() {
+        if let Ok(mut guard) = self.inner.child.lock() {
             if let Some(child) = guard.as_mut() {
                 return matches!(child.try_wait(), Ok(None));
             }
@@ -448,12 +466,6 @@ impl MihomoManager {
     }
 }
 
-impl Drop for MihomoManager {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,7 +480,12 @@ mod tests {
         settings.controller_port = 29099;
 
         let mgr = MihomoManager::new();
-        mgr.start(&settings).expect("mihomo start failed");
+        // 模拟 UI 后台任务克隆 MihomoManager 后 drop，确保不会误杀内核
+        {
+            let cloned = mgr.clone();
+            cloned.start(&settings).expect("mihomo start failed");
+        }
+        assert!(mgr.is_child_running(), "dropping cloned MihomoManager must not kill child");
 
         let mut snap = RuntimeSnapshot::default();
         for _ in 0..25 {
