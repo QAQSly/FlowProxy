@@ -53,6 +53,7 @@ pub struct FlowProxyApp {
 
 impl FlowProxyApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let _ = MihomoManager::ensure_embedded_core();
         let settings = load_settings();
         let mihomo = MihomoManager::new();
         let is_admin = is_elevated();

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "A clean, Material Design 3 proxy client built with Rust and GPUI Kit, featuring visual per-app exclusion for mihomo."
 
+[features]
+default = []
+embed-core = []
+
 [dependencies]
 gpui-kit = "1.2.0"
 anyhow = "1.0"

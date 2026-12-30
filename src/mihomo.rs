@@ -16,6 +16,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+#[cfg(all(feature = "embed-core", target_os = "windows"))]
+const EMBEDDED_MIHOMO: &[u8] = include_bytes!("../core/mihomo.exe");
+
 /// 管理 mihomo 内核子进程与 External Controller HTTP API
 #[derive(Clone)]
 pub struct MihomoManager {
@@ -27,6 +30,28 @@ impl MihomoManager {
         Self {
             child: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 若编译时启用了 `embed-core`，自动将内置的 mihomo.exe 原子释放到数据目录
+    pub fn ensure_embedded_core() -> Option<PathBuf> {
+        #[cfg(all(feature = "embed-core", target_os = "windows"))]
+        {
+            let target = app_data_dir().join("core").join("mihomo.exe");
+            let need_write = match std::fs::metadata(&target) {
+                Ok(meta) => meta.len() != EMBEDDED_MIHOMO.len() as u64,
+                Err(_) => true,
+            };
+            if need_write {
+                let tmp = app_data_dir().join("core").join("mihomo.exe.tmp");
+                if std::fs::write(&tmp, EMBEDDED_MIHOMO).is_ok() {
+                    let _ = std::fs::rename(&tmp, &target);
+                }
+            }
+            if target.exists() {
+                return Some(target);
+            }
+        }
+        None
     }
 
     /// 自动探测 mihomo 可执行文件路径
@@ -54,7 +79,7 @@ impl MihomoManager {
             }
         }
 
-        // 3. 当前工作目录
+        // 3. 当前工作目录及用户数据目录
         for candidate in [
             PathBuf::from("mihomo.exe"),
             PathBuf::from("core").join("mihomo.exe"),
@@ -65,7 +90,8 @@ impl MihomoManager {
             }
         }
 
-        None
+        // 4. 若启用单文件内置内核，自动释放并返回
+        Self::ensure_embedded_core()
     }
 
     /// 从 GitHub Releases 自动下载并解压最新版 Windows mihomo 内核到 %APPDATA%/FlowProxy/core/mihomo.exe
