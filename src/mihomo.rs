@@ -10,8 +10,11 @@ use std::fs::OpenOptions;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+static LOCAL_API_FAST: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+static LOCAL_API_DELAY: OnceLock<reqwest::blocking::Client> = OnceLock::new();
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -20,7 +23,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[cfg(all(feature = "embed-core", target_os = "windows"))]
-const EMBEDDED_MIHOMO: &[u8] = include_bytes!("../core/mihomo.exe");
+const EMBEDDED_MIHOMO_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mihomo.exe.gz"));
 
 struct ManagedChild {
     child: Mutex<Option<Child>>,
@@ -58,19 +61,52 @@ impl MihomoManager {
         }
     }
 
-    /// 若编译时启用了 `embed-core`，自动将内置的 mihomo.exe 原子释放到数据目录
+    /// 若编译时启用了 `embed-core`，自动将内置 gzip 压缩的 mihomo.exe 原子解压释放到数据目录
     pub fn ensure_embedded_core() -> Option<PathBuf> {
         #[cfg(all(feature = "embed-core", target_os = "windows"))]
         {
-            let target = app_data_dir().join("core").join("mihomo.exe");
-            let need_write = match std::fs::metadata(&target) {
-                Ok(meta) => meta.len() != EMBEDDED_MIHOMO.len() as u64,
-                Err(_) => true,
-            };
-            if need_write {
-                let tmp = app_data_dir().join("core").join("mihomo.exe.tmp");
-                if std::fs::write(&tmp, EMBEDDED_MIHOMO).is_ok() {
-                    let _ = std::fs::rename(&tmp, &target);
+            use std::io::Read;
+            let core_dir = app_data_dir().join("core");
+            let target = core_dir.join("mihomo.exe");
+            let stamp = core_dir.join("mihomo.stamp");
+            let expected_stamp = format!(
+                "{}:{}",
+                env!("CARGO_PKG_VERSION"),
+                EMBEDDED_MIHOMO_GZ.len()
+            );
+
+            let up_to_date = target.exists()
+                && std::fs::read_to_string(&stamp)
+                    .map(|s| s.trim() == expected_stamp)
+                    .unwrap_or(false);
+
+            if !up_to_date {
+                let tmp = core_dir.join("mihomo.exe.tmp");
+                let mut decoder = flate2::read::GzDecoder::new(EMBEDDED_MIHOMO_GZ);
+                if let Ok(mut out) = std::fs::File::create(&tmp) {
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut ok = true;
+                    loop {
+                        match decoder.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if std::io::Write::write_all(&mut out, &buf[..n]).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    drop(out);
+                    if ok && std::fs::rename(&tmp, &target).is_ok() {
+                        let _ = std::fs::write(&stamp, &expected_stamp);
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
                 }
             }
             if target.exists() {
@@ -292,12 +328,25 @@ impl MihomoManager {
         false
     }
 
-    /// 创建访问本机 127.0.0.1 控制端口专用的 HTTP 客户端（必须禁用系统代理！）
-    fn local_api_client(timeout_secs: u64) -> Result<reqwest::blocking::Client> {
-        Ok(reqwest::blocking::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(timeout_secs))
-            .build()?)
+    /// 复用本机 127.0.0.1 控制端口专用的全局 HTTP 连接池（禁用系统代理，避免每次轮询重建 Client）
+    fn local_api_client(timeout_secs: u64) -> Result<&'static reqwest::blocking::Client> {
+        if timeout_secs >= 5 {
+            Ok(LOCAL_API_DELAY.get_or_init(|| {
+                reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(6))
+                    .build()
+                    .expect("build local delay http client")
+            }))
+        } else {
+            Ok(LOCAL_API_FAST.get_or_init(|| {
+                reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .expect("build local fast http client")
+            }))
+        }
     }
 
     /// 重新生成 runtime_config.yaml 并热重载 mihomo（无需重启进程）

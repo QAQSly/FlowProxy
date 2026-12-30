@@ -1735,11 +1735,12 @@ checksum = "8ce81f49ae8a0482e4c55ea62ebbd7e5a686af544c00b9d090bba3ff9be97b3d"
 
 [[package]]
 name = "flowproxy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "chrono",
  "dirs 6.0.0",
+ "flate2",
  "gpui-kit",
  "reqwest",
  "rfd",

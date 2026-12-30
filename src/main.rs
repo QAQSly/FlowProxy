@@ -8,12 +8,67 @@ mod tray;
 mod ui;
 mod updater;
 
-use gpui_kit::{AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    AppContext, AssetSource, Bounds, Result, SharedString, TaskExt, WindowBounds, WindowOptions,
+    px, size,
+};
+use std::borrow::Cow;
 use ui::app::FlowProxyApp;
+
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        Activity,
+        Check,
+        Cpu,
+        Download,
+        File,
+        Folder,
+        Globe,
+        Layers,
+        LayoutDashboard,
+        Minimize2,
+        Moon,
+        Plus,
+        Power,
+        RefreshCw,
+        Settings,
+        Shield,
+        ShieldCheck,
+        SlidersHorizontal,
+        Sun,
+        Trash,
+        Zap
+    ]
+);
+
+/// 按需图标源：仅打包应用用到的图标 + gpui-component 默认内部图标（比 AllAssets 减少 95%+ 无用 SVG）
+struct FlowAssets;
+
+impl AssetSource for FlowAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Ok(Some(data)) = ExtraIcons.load(path) {
+            return Ok(Some(data));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = ExtraIcons.list(path).unwrap_or_default();
+        if let Ok(defaults) = gpui_kit::assets::Assets.list(path) {
+            for item in defaults {
+                if !items.contains(&item) {
+                    items.push(item);
+                }
+            }
+        }
+        Ok(items)
+    }
+}
 
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(FlowAssets)
         .run(|cx| {
             gpui_kit::init(cx);
 
