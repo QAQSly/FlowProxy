@@ -84,10 +84,8 @@ pub struct FlowProxyApp {
 
 impl FlowProxyApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let _ = MihomoManager::ensure_embedded_core();
         let settings = load_settings();
         let mihomo = MihomoManager::new();
-        let is_admin = is_elevated();
 
         // 同步 gpui-component 的明暗主题，保证 Input 光标与文字对比度正确
         Self::sync_kit_theme(settings.dark_mode, window, cx);
@@ -130,8 +128,6 @@ impl FlowProxyApp {
             s
         });
 
-        let resolved_core = MihomoManager::resolve_binary(&settings);
-
         let mut app = Self {
             page: NavPage::Dashboard,
             settings,
@@ -157,8 +153,8 @@ impl FlowProxyApp {
             new_domain_kind: DomainRuleKind::DomainSuffix,
             running_processes: Vec::new(),
             show_process_picker: false,
-            is_admin,
-            resolved_core,
+            is_admin: false,
+            resolved_core: None,
             status_toast: None,
             busy_text: None,
             sub_name_input,
@@ -174,6 +170,8 @@ impl FlowProxyApp {
             user_agent_input,
         };
 
+        // 把耗时的内核解压释放与管理员权限检测全部放到后台线程，确保主窗口零阻塞秒开
+        app.init_startup_async(cx);
         // 如果系统里已有正在运行的 mihomo 控制器，启动时自动读取一次快照
         app.refresh_snapshot_async(cx);
         // 后台轻量化定时轮询：仅在「仪表盘/请求/日志」页按需刷新
@@ -183,6 +181,27 @@ impl FlowProxyApp {
         // 启动后延迟静默检查更新与订阅定时自动更新
         app.start_background_maintenance(cx);
         app
+    }
+
+    fn init_startup_async(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let (resolved, admin) = bg
+                .spawn(async move {
+                    let _ = MihomoManager::ensure_embedded_core();
+                    let resolved = MihomoManager::resolve_binary(&settings);
+                    let admin = is_elevated();
+                    (resolved, admin)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.resolved_core = resolved;
+                app.is_admin = admin;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn sync_kit_theme(dark: bool, window: &mut Window, cx: &mut Context<Self>) {

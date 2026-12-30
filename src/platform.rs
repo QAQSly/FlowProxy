@@ -81,12 +81,16 @@ pub fn pick_mihomo_binary() -> Option<PathBuf> {
 /// 检测当前进程是否拥有管理员权限（TUN 模式需要）
 #[cfg(windows)]
 pub fn is_elevated() -> bool {
-    use std::process::Command;
-    // `net session` 在非管理员下一定返回非 0，简单无额外 Win32 FFI 依赖
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
     Command::new("net")
         .arg("session")
-        .output()
-        .map(|o| o.status.success())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
         .unwrap_or(false)
 }
 
