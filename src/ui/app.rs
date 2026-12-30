@@ -4,8 +4,9 @@ use crate::config::{
 };
 use crate::mihomo::MihomoManager;
 use crate::model::{
-    AppExclusionRule, AppRuleKind, AppSettings, ConnectionsSnapshot, ExclusionMode, ProxyMode,
-    RunningProcess, RuntimeSnapshot, SeedColor, format_bytes,
+    AppExclusionRule, AppRuleKind, AppSettings, ConnectionsSnapshot, DomainExclusionRule,
+    DomainRuleKind, ExclusionMode, ProxyMode, RunningProcess, RuntimeSnapshot, SeedColor,
+    format_bytes,
 };
 use crate::platform::{
     is_elevated, list_running_processes, pick_directory, pick_executable_file, pick_mihomo_binary,
@@ -41,6 +42,8 @@ pub struct FlowProxyApp {
     expanded_conn_id: Option<String>,
     conn_route_filter: u8, // 0 = 全部, 1 = 仅代理, 2 = 仅直连
     selected_group: Option<String>,
+    exclusion_tab: u8, // 0 = 应用排除, 1 = 域名排除
+    new_domain_kind: DomainRuleKind,
     running_processes: Vec<RunningProcess>,
     show_process_picker: bool,
     is_admin: bool,
@@ -52,6 +55,7 @@ pub struct FlowProxyApp {
     sub_name_input: Entity<InputState>,
     sub_url_input: Entity<InputState>,
     manual_app_input: Entity<InputState>,
+    manual_domain_input: Entity<InputState>,
     proc_search_input: Entity<InputState>,
     conn_search_input: Entity<InputState>,
     mixed_port_input: Entity<InputState>,
@@ -74,6 +78,9 @@ impl FlowProxyApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("粘贴 Clash / mihomo 订阅链接 https://..."));
         let manual_app_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入进程名（如 WeChat.exe 或 steam.exe）"));
+        let manual_domain_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入域名或关键词（如 baidu.com、internal.corp）")
+        });
         let proc_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索正在运行的应用或路径..."));
         let conn_search_input =
@@ -103,6 +110,8 @@ impl FlowProxyApp {
             expanded_conn_id: None,
             conn_route_filter: 0,
             selected_group: None,
+            exclusion_tab: 0,
+            new_domain_kind: DomainRuleKind::DomainSuffix,
             running_processes: Vec::new(),
             show_process_picker: false,
             is_admin,
@@ -112,6 +121,7 @@ impl FlowProxyApp {
             sub_name_input,
             sub_url_input,
             manual_app_input,
+            manual_domain_input,
             proc_search_input,
             conn_search_input,
             mixed_port_input,
@@ -603,6 +613,52 @@ impl FlowProxyApp {
         self.reload_or_save_runtime("已添加应用排除规则", cx);
     }
 
+    fn add_domain_rule(
+        &mut self,
+        pattern: String,
+        kind: DomainRuleKind,
+        note: String,
+        cx: &mut Context<Self>,
+    ) {
+        let cleaned = pattern
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if cleaned.is_empty() {
+            return;
+        }
+        if self
+            .settings
+            .domain_exclusions
+            .iter()
+            .any(|r| r.pattern.to_lowercase() == cleaned && r.kind == kind)
+        {
+            self.set_toast(format!("{} 已在域名排除列表中", cleaned), false);
+            cx.notify();
+            return;
+        }
+
+        self.settings.domain_exclusions.insert(
+            0,
+            DomainExclusionRule {
+                id: Uuid::new_v4().to_string(),
+                pattern: cleaned,
+                kind,
+                enabled: true,
+                note,
+            },
+        );
+        self.reload_or_save_runtime("已添加域名排除规则", cx);
+    }
+
     fn scan_running_processes(&mut self, cx: &mut Context<Self>) {
         self.show_process_picker = true;
         self.busy_text = Some("正在扫描运行中的应用程序...".to_string());
@@ -774,7 +830,13 @@ impl FlowProxyApp {
             .app_exclusions
             .iter()
             .filter(|r| r.enabled)
-            .count();
+            .count()
+            + self
+                .settings
+                .domain_exclusions
+                .iter()
+                .filter(|r| r.enabled)
+                .count();
         let is_running = self.snapshot.core_running;
 
         div()
@@ -863,7 +925,7 @@ impl FlowProxyApp {
                     .child(
                         nav_rail_item(
                             "nav-apprules",
-                            "应用排除",
+                            "排除规则",
                             IconName::ShieldCheck,
                             self.page == NavPage::AppRules,
                             Some(enabled_exclusions),
@@ -1918,6 +1980,20 @@ impl FlowProxyApp {
                         let proc_path = conn.process_path.clone();
                         let can_exclude = !proc_name.is_empty()
                             && !existing_patterns.contains(&proc_name.to_lowercase());
+                        let clean_host = conn
+                            .host
+                            .split(':')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let can_exclude_domain = !clean_host.is_empty()
+                            && clean_host.chars().any(|c| c.is_ascii_alphabetic())
+                            && !self
+                                .settings
+                                .domain_exclusions
+                                .iter()
+                                .any(|r| r.pattern.eq_ignore_ascii_case(&clean_host));
 
                         m3_card(p)
                             .py(px(12.))
@@ -2100,6 +2176,31 @@ impl FlowProxyApp {
                                                         )),
                                                     )
                                                 })
+                                                .when(can_exclude_domain, |el2| {
+                                                    let dom = clean_host.clone();
+                                                    el2.child(
+                                                        m3_button(
+                                                            SharedString::from(format!(
+                                                                "excl-dom-{}-{}",
+                                                                i, conn.id
+                                                            )),
+                                                            "排除此域名",
+                                                            Some(IconName::Globe),
+                                                            M3ButtonStyle::Tonal,
+                                                            p,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.add_domain_rule(
+                                                                    dom.clone(),
+                                                                    DomainRuleKind::DomainSuffix,
+                                                                    "从请求概览一键排除".to_string(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
                                                 .child(
                                                     m3_button(
                                                         SharedString::from(format!(
@@ -2151,6 +2252,19 @@ impl FlowProxyApp {
             .take(40)
             .collect();
 
+        let app_enabled = self
+            .settings
+            .app_exclusions
+            .iter()
+            .filter(|r| r.enabled)
+            .count();
+        let domain_enabled = self
+            .settings
+            .domain_exclusions
+            .iter()
+            .filter(|r| r.enabled)
+            .count();
+
         div()
             .flex()
             .flex_col()
@@ -2177,13 +2291,13 @@ impl FlowProxyApp {
                                             .text_size(px(16.))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(p.on_surface)
-                                            .child("按应用程序分流控制（支持系统代理 & TUN 模式）"),
+                                            .child("应用与域名排除控制（支持系统代理 & TUN 模式）"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.on_surface_variant)
-                                            .child("自动注入 find-process-mode: strict 与 PROCESS 规则至配置顶部，修改后自动热重载"),
+                                            .child("同时支持按应用程序进程和按域名/关键词排除，修改后自动热重载"),
                                     ),
                             )
                             .child(
@@ -2195,15 +2309,15 @@ impl FlowProxyApp {
                                     p,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reload_or_save_runtime("应用排除规则已刷新", cx);
+                                    this.reload_or_save_runtime("排除规则已刷新", cx);
                                 })),
                             ),
                     )
                     // 黑名单 / 白名单分段按钮
                     .child(
                         [
-                            (ExclusionMode::Blacklist, "黑名单模式（排除以下应用直连）"),
-                            (ExclusionMode::Whitelist, "白名单模式（仅以下应用走代理）"),
+                            (ExclusionMode::Blacklist, "黑名单模式（排除以下应用与域名直连）"),
+                            (ExclusionMode::Whitelist, "白名单模式（仅以下应用与域名走代理）"),
                         ]
                         .into_iter()
                         .fold(
@@ -2246,15 +2360,244 @@ impl FlowProxyApp {
                                         .child(title)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.settings.exclusion_mode = mode;
-                                            this.reload_or_save_runtime("已切换应用分流模式", cx);
+                                            this.reload_or_save_runtime("已切换分流模式", cx);
                                         })),
                                 )
                             },
                         ),
                     ),
             )
-            // 添加应用操作栏（扫描运行中进程 / 选 .exe / 选目录 / 手动输入）
+            // 应用排除 / 域名排除 子标签切换
             .child(
+                [
+                    (0u8, format!("应用排除（{} 条生效）", app_enabled)),
+                    (1u8, format!("域名排除（{} 条生效）", domain_enabled)),
+                ]
+                .into_iter()
+                .fold(div().flex().gap(px(10.)), |row, (tab, title)| {
+                    let active = self.exclusion_tab == tab;
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("excl-tab-{}", tab)))
+                            .cursor_pointer()
+                            .px(px(18.))
+                            .py(px(9.))
+                            .rounded_full()
+                            .bg(if active {
+                                p.primary
+                            } else {
+                                p.surface_container_low
+                            })
+                            .text_color(if active {
+                                p.on_primary
+                            } else {
+                                p.on_surface_variant
+                            })
+                            .text_size(px(13.))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child(title)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.exclusion_tab = tab;
+                                cx.notify();
+                            })),
+                    )
+                }),
+            )
+            .when(self.exclusion_tab == 1, |el| {
+                let target_tag = if self.settings.exclusion_mode == ExclusionMode::Blacklist {
+                    "DIRECT"
+                } else {
+                    "PROXY"
+                };
+                el.child(
+                    m3_tonal_card(p)
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            [
+                                DomainRuleKind::DomainSuffix,
+                                DomainRuleKind::Domain,
+                                DomainRuleKind::DomainKeyword,
+                            ]
+                            .into_iter()
+                            .fold(
+                                div().flex().items_center().gap(px(8.)),
+                                |row, kind| {
+                                    let active = self.new_domain_kind == kind;
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!("dom-kind-{:?}", kind)))
+                                            .cursor_pointer()
+                                            .px(px(14.))
+                                            .py(px(6.))
+                                            .rounded_full()
+                                            .bg(if active {
+                                                p.secondary_container
+                                            } else {
+                                                p.surface_container_lowest
+                                            })
+                                            .text_color(if active {
+                                                p.on_secondary_container
+                                            } else {
+                                                p.on_surface_variant
+                                            })
+                                            .text_size(px(12.))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child(kind.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.new_domain_kind = kind;
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.manual_domain_input).cleanable(true)),
+                                )
+                                .child(
+                                    m3_button(
+                                        "btn-add-domain",
+                                        "添加域名排除",
+                                        Some(IconName::Plus),
+                                        M3ButtonStyle::Filled,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let val =
+                                            this.manual_domain_input.read(cx).value().to_string();
+                                        if !val.trim().is_empty() {
+                                            let kind = this.new_domain_kind;
+                                            this.manual_domain_input.update(cx, |s, cx| {
+                                                s.set_value("", window, cx)
+                                            });
+                                            this.add_domain_rule(
+                                                val,
+                                                kind,
+                                                "手动添加".to_string(),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .children(self.settings.domain_exclusions.iter().map(|rule| {
+                            let rid_toggle = rule.id.clone();
+                            let rid_del = rule.id.clone();
+                            let preview = rule.to_mihomo_rule(target_tag);
+
+                            m3_card(p)
+                                .py(px(14.))
+                                .px(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(14.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(p.on_surface)
+                                                        .child(rule.pattern.clone()),
+                                                )
+                                                .child(m3_badge(
+                                                    rule.kind.label(),
+                                                    p.secondary_container,
+                                                    p.on_secondary_container,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(p.on_surface_variant)
+                                                .truncate()
+                                                .child(preview),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(12.))
+                                        .child(
+                                            m3_switch(
+                                                SharedString::from(format!("sw-dom-{}", rule.id)),
+                                                rule.enabled,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(item) = this
+                                                    .settings
+                                                    .domain_exclusions
+                                                    .iter_mut()
+                                                    .find(|r| r.id == rid_toggle)
+                                                {
+                                                    item.enabled = !item.enabled;
+                                                }
+                                                this.reload_or_save_runtime(
+                                                    "已更新域名排除状态",
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "del-dom-{}",
+                                                    rule.id
+                                                )))
+                                                .cursor_pointer()
+                                                .size(px(34.))
+                                                .rounded_full()
+                                                .bg(p.surface_container_low)
+                                                .text_color(p.error)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(IconName::Trash)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings
+                                                        .domain_exclusions
+                                                        .retain(|r| r.id != rid_del);
+                                                    this.reload_or_save_runtime(
+                                                        "已移除域名排除规则",
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                        })),
+                )
+            })
+            // 应用排除面板（exclusion_tab == 0）
+            .when(self.exclusion_tab == 0, |el| {
+                el.child(
                 m3_tonal_card(p)
                     .flex()
                     .flex_col()
@@ -2554,6 +2897,7 @@ impl FlowProxyApp {
                             )
                     })),
             )
+            })
     }
 
     fn render_profiles(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3051,7 +3395,7 @@ impl Render for FlowProxyApp {
             NavPage::Dashboard => "概览",
             NavPage::Proxies => "节点选择",
             NavPage::Connections => "请求概览",
-            NavPage::AppRules => "应用排除",
+            NavPage::AppRules => "排除规则",
             NavPage::Profiles => "订阅管理",
             NavPage::Settings => "设置",
         };

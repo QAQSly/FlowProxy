@@ -198,7 +198,7 @@ pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
         root.insert(Value::String("dns".into()), Value::Mapping(dns));
     }
 
-    // 3. 注入可视化应用排除规则到 rules 最顶部
+    // 3. 注入可视化应用排除与域名排除规则到 rules 最顶部
     let existing_rules = root
         .get(&Value::String("rules".into()))
         .and_then(|v| v.as_sequence())
@@ -208,16 +208,22 @@ pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
     let mut merged_rules: Vec<Value> = Vec::new();
     match settings.exclusion_mode {
         ExclusionMode::Blacklist => {
-            // 黑名单：勾选的应用强制 DIRECT，放在所有订阅规则之前
+            // 黑名单：勾选的应用与域名强制 DIRECT，放在所有订阅规则之前
             for rule in settings.app_exclusions.iter().filter(|r| r.enabled) {
+                merged_rules.push(Value::String(rule.to_mihomo_rule("DIRECT")));
+            }
+            for rule in settings.domain_exclusions.iter().filter(|r| r.enabled) {
                 merged_rules.push(Value::String(rule.to_mihomo_rule("DIRECT")));
             }
             merged_rules.extend(existing_rules);
         }
         ExclusionMode::Whitelist => {
-            // 白名单：找到第一个非 DIRECT/REJECT 的代理组，仅勾选的应用走该组，其余全部 DIRECT
+            // 白名单：找到第一个非 DIRECT/REJECT 的代理组，仅勾选的应用/域名走该组，其余全部 DIRECT
             let default_group = find_primary_proxy_group(&root).unwrap_or_else(|| "PROXY".to_string());
             for rule in settings.app_exclusions.iter().filter(|r| r.enabled) {
+                merged_rules.push(Value::String(rule.to_mihomo_rule(&default_group)));
+            }
+            for rule in settings.domain_exclusions.iter().filter(|r| r.enabled) {
                 merged_rules.push(Value::String(rule.to_mihomo_rule(&default_group)));
             }
             merged_rules.push(Value::String("MATCH,DIRECT".into()));

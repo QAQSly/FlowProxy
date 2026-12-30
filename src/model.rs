@@ -71,6 +71,47 @@ impl Default for ExclusionMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainRuleKind {
+    /// 域名后缀匹配，例如 baidu.com -> DOMAIN-SUFFIX,baidu.com,DIRECT
+    DomainSuffix,
+    /// 精确域名匹配，例如 api.example.com -> DOMAIN,api.example.com,DIRECT
+    Domain,
+    /// 域名关键词匹配，例如 internal -> DOMAIN-KEYWORD,internal,DIRECT
+    DomainKeyword,
+}
+
+impl DomainRuleKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            DomainRuleKind::DomainSuffix => "域名后缀",
+            DomainRuleKind::Domain => "精确域名",
+            DomainRuleKind::DomainKeyword => "关键词",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainExclusionRule {
+    pub id: String,
+    pub pattern: String,
+    pub kind: DomainRuleKind,
+    pub enabled: bool,
+    pub note: String,
+}
+
+impl DomainExclusionRule {
+    pub fn to_mihomo_rule(&self, target: &str) -> String {
+        let p = self.pattern.trim();
+        match self.kind {
+            DomainRuleKind::DomainSuffix => format!("DOMAIN-SUFFIX,{},{}", p, target),
+            DomainRuleKind::Domain => format!("DOMAIN,{},{}", p, target),
+            DomainRuleKind::DomainKeyword => format!("DOMAIN-KEYWORD,{},{}", p, target),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppExclusionRule {
     pub id: String,
@@ -167,6 +208,8 @@ pub struct AppSettings {
     pub exclusion_mode: ExclusionMode,
     pub profiles: Vec<ProfileItem>,
     pub app_exclusions: Vec<AppExclusionRule>,
+    #[serde(default)]
+    pub domain_exclusions: Vec<DomainExclusionRule>,
 }
 
 impl Default for AppSettings {
@@ -208,6 +251,15 @@ impl Default for AppSettings {
                     kind: AppRuleKind::ProcessName,
                     enabled: false,
                     note: "大流量下载避免消耗节点流量".to_string(),
+                },
+            ],
+            domain_exclusions: vec![
+                DomainExclusionRule {
+                    id: "preset-local".to_string(),
+                    pattern: "local".to_string(),
+                    kind: DomainRuleKind::DomainSuffix,
+                    enabled: true,
+                    note: "局域网本地域名直连".to_string(),
                 },
             ],
         }
