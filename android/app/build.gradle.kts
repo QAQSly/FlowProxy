@@ -12,8 +12,8 @@ android {
         applicationId = "com.qaqsly.flowproxy"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.3.2"
+        versionCode = 2
+        versionName = "0.4.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -50,6 +50,7 @@ android {
 }
 
 dependencies {
+    implementation(files("libs/hev-socks5-tunnel.aar"))
     implementation(platform("androidx.compose:compose-bom:2025.02.00"))
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")

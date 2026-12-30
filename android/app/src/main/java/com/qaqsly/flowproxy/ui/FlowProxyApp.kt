@@ -28,6 +28,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.qaqsly.flowproxy.core.AndroidUpdateInfo
+import com.qaqsly.flowproxy.core.AppUpdater
 import com.qaqsly.flowproxy.core.ConfigStore
 import com.qaqsly.flowproxy.core.FlowVpnService
 import com.qaqsly.flowproxy.core.MihomoCore
@@ -66,6 +68,8 @@ fun FlowProxyApp(
     var sites by remember { mutableStateOf(SiteStatus.defaults()) }
     var installedApps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
     var appsLoaded by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<AndroidUpdateInfo?>(null) }
+    var updating by remember { mutableStateOf(false) }
     var snackbarMsg by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -106,11 +110,27 @@ fun FlowProxyApp(
         }
     }
 
-    // 首次进入「排除」页时异步扫描手机已安装 App（带图标）
+    // 切换页面时按需立刻刷新节点或加载应用列表
     LaunchedEffect(currentTab) {
-        if (currentTab == Tab.RULES && !appsLoaded) {
+        if (currentTab == Tab.PROXIES) {
+            val snap = withContext(Dispatchers.IO) { MihomoCore.fetchSnapshot(settings.controllerPort) }
+            snapshot = snap
+            if (selectedGroup == null || snap.groups.none { it.name == selectedGroup }) {
+                selectedGroup = snap.groups.firstOrNull()?.name
+            }
+        } else if (currentTab == Tab.RULES && !appsLoaded) {
             installedApps = withContext(Dispatchers.IO) { loadInstalledApps(context) }
             appsLoaded = true
+        }
+    }
+
+    // 启动 4 秒后静默检查一次 GitHub 新版本
+    LaunchedEffect(Unit) {
+        delay(4000)
+        runCatching {
+            withContext(Dispatchers.IO) { AppUpdater.checkLatest(settings.mixedPort, snapshot.running) }
+        }.onSuccess { info ->
+            if (info != null) updateInfo = info
         }
     }
 
@@ -304,7 +324,43 @@ fun FlowProxyApp(
 
                     Tab.SETTINGS -> SettingsScreen(
                         settings = settings,
-                        onUpdate = { updateSettings(it) }
+                        updateInfo = updateInfo,
+                        updating = updating,
+                        onUpdate = { updateSettings(it) },
+                        onCheckUpdate = {
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    val info = AppUpdater.checkLatest(settings.mixedPort, snapshot.running)
+                                    withContext(Dispatchers.Main) {
+                                        updateInfo = info
+                                        snackbarMsg = if (info != null) {
+                                            "发现新版本 ${info.latestVersion}"
+                                        } else {
+                                            "当前 v${AppUpdater.CURRENT_VERSION} 已是最新版本"
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    withContext(Dispatchers.Main) {
+                                        snackbarMsg = "检查更新失败：${e.message}"
+                                    }
+                                }
+                            }
+                        },
+                        onDownloadUpdate = { url ->
+                            updating = true
+                            snackbarMsg = "正在下载新版 APK..."
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    AppUpdater.downloadAndInstallApk(context, url, settings.mixedPort, snapshot.running)
+                                } catch (e: Exception) {
+                                    withContext(Dispatchers.Main) {
+                                        snackbarMsg = "下载更新失败：${e.message}"
+                                    }
+                                } finally {
+                                    withContext(Dispatchers.Main) { updating = false }
+                                }
+                            }
+                        }
                     )
                 }
             }
@@ -359,8 +415,16 @@ private fun DashboardScreen(
                         )
                         if (snapshot.running) {
                             Text(
-                                text = "活跃连接 ${snapshot.activeConnections} · ↓${formatBytes(snapshot.downloadTotal)} ↑${formatBytes(snapshot.uploadTotal)}",
+                                text = "内核 ${snapshot.version} · 活跃连接 ${snapshot.activeConnections} · ↓${formatBytes(snapshot.downloadTotal)} ↑${formatBytes(snapshot.uploadTotal)}",
                                 style = MaterialTheme.typography.labelSmall
+                            )
+                        } else if (!FlowVpnService.lastError.isNullOrBlank()) {
+                            Text(
+                                text = "状态提示：${FlowVpnService.lastError}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -763,7 +827,11 @@ private fun ProfilesScreen(
 @Composable
 private fun SettingsScreen(
     settings: AppSettings,
-    onUpdate: (AppSettings) -> Unit
+    updateInfo: AndroidUpdateInfo?,
+    updating: Boolean,
+    onUpdate: (AppSettings) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onDownloadUpdate: (String) -> Unit
 ) {
     var ua by remember(settings.userAgent) { mutableStateOf(settings.userAgent) }
 
@@ -771,6 +839,50 @@ private fun SettingsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item {
+            Card(shape = RoundedCornerShape(20.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("关于与自动更新", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text("当前版本 v${AppUpdater.CURRENT_VERSION}", style = MaterialTheme.typography.labelSmall)
+                        }
+                        FilledTonalButton(onClick = onCheckUpdate, enabled = !updating) {
+                            Text("检查更新")
+                        }
+                    }
+                    if (updateInfo != null) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("发现新版本 ${updateInfo.latestVersion}", fontWeight = FontWeight.SemiBold)
+                                if (updateInfo.releaseNotes.isNotBlank()) {
+                                    Text(updateInfo.releaseNotes, style = MaterialTheme.typography.labelSmall)
+                                }
+                                if (!updateInfo.apkDownloadUrl.isNullOrBlank()) {
+                                    Button(
+                                        onClick = { onDownloadUpdate(updateInfo.apkDownloadUrl) },
+                                        enabled = !updating
+                                    ) {
+                                        Text(if (updating) "下载中..." else "立即下载并安装更新")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Card(shape = RoundedCornerShape(20.dp)) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

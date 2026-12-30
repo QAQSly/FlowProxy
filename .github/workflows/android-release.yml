@@ -28,10 +28,14 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: Download latest mihomo android-arm64-v8 core
+      - name: Download mihomo core, hev-socks5-tunnel AAR and country.mmdb
         run: |
           set -e
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p android/app/src/main/assets
+          mkdir -p android/app/libs
+
+          # 1. mihomo android-arm64-v8 core
           URL=$(curl -sL -H "User-Agent: FlowProxy-CI" https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
             | jq -r '.assets[] | select(.name | test("^mihomo-android-arm64-v8.*\\.gz$")) | .browser_download_url' \
             | head -n 1)
@@ -40,6 +44,14 @@ jobs:
           gzip -d mihomo.gz
           chmod +x mihomo
           mv mihomo android/app/src/main/jniLibs/arm64-v8a/libmihomo.so
+
+          # 2. hev-socks5-tunnel official Android AAR (full TCP+UDP+DNS TUN forwarding)
+          curl -fL "https://github.com/heiher/hev-socks5-tunnel/releases/latest/download/hev-socks5-tunnel.aar" \
+            -o android/app/libs/hev-socks5-tunnel.aar
+
+          # 3. Bundled country.mmdb so first launch starts offline in <1s
+          curl -fL "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/country.mmdb" \
+            -o android/app/src/main/assets/country.mmdb
 
       - name: Build Android Release APK
         working-directory: android

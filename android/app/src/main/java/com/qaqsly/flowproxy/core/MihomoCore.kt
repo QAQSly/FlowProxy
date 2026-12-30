@@ -39,8 +39,32 @@ object MihomoCore {
     fun coreBinary(context: Context): File =
         File(context.applicationInfo.nativeLibraryDir, "libmihomo.so")
 
+    fun ensureBundledGeoData(context: Context, store: ConfigStore) {
+        val mmdb = File(store.coreWorkDir, "country.mmdb")
+        if (mmdb.exists() && mmdb.length() > 100_000) return
+        try {
+            context.assets.open("country.mmdb").use { input ->
+                val tmp = File(store.coreWorkDir, "country.mmdb.tmp")
+                tmp.outputStream().use { out -> input.copyTo(out) }
+                tmp.renameTo(mmdb)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun readLastLogLine(store: ConfigStore): String? {
+        val f = File(store.coreWorkDir, "core.log")
+        if (!f.exists()) return null
+        return try {
+            f.readLines().lastOrNull { it.isNotBlank() }?.trim()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun start(context: Context, store: ConfigStore, settings: AppSettings) {
         stop()
+        ensureBundledGeoData(context, store)
         val bin = coreBinary(context)
         if (!bin.exists()) {
             throw IllegalStateException("未找到内置内核 libmihomo.so（请使用正式打包 APK 安装）")

@@ -200,7 +200,7 @@ class ConfigStore(private val context: Context) {
      */
     fun generateRuntimeConfig(settings: AppSettings): File {
         val active = settings.profiles.firstOrNull { it.id == settings.activeProfileId }
-        val raw = if (active != null && File(active.filePath).exists()) {
+        val raw = (if (active != null && File(active.filePath).exists()) {
             File(active.filePath).readText()
         } else {
             """
@@ -213,7 +213,7 @@ class ConfigStore(private val context: Context) {
             rules:
               - MATCH,DIRECT
             """.trimIndent()
-        }
+        }).removePrefix("\uFEFF")
 
         // 过滤掉顶层的旧端口、secret、external-controller 与 mode 字段，随后由我们在顶部统一覆盖
         val dropPrefixes = listOf(
