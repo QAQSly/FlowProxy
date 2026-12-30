@@ -193,6 +193,10 @@ impl SeedColor {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub dark_mode: bool,
@@ -204,6 +208,10 @@ pub struct AppSettings {
     pub tun_enabled: bool,
     pub mihomo_path: String,
     pub bypass_domains: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default = "default_true")]
+    pub verify_tls: bool,
     pub active_profile_id: Option<String>,
     pub exclusion_mode: ExclusionMode,
     pub profiles: Vec<ProfileItem>,
@@ -224,6 +232,8 @@ impl Default for AppSettings {
             tun_enabled: false,
             mihomo_path: String::new(),
             bypass_domains: "localhost;127.*;10.*;172.16.*;192.168.*;<local>".to_string(),
+            user_agent: String::new(),
+            verify_tls: true,
             active_profile_id: None,
             exclusion_mode: ExclusionMode::Blacklist,
             profiles: Vec::new(),

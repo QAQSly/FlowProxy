@@ -41,17 +41,34 @@ pub fn save_settings(settings: &AppSettings) -> Result<()> {
     Ok(())
 }
 
+pub const DEFAULT_USER_AGENT: &str = "clash-verge/v2.0.0 mihomo/1.19";
+
+fn build_sub_client(user_agent: &str, verify_tls: bool) -> Result<reqwest::blocking::Client> {
+    let ua = if user_agent.trim().is_empty() {
+        DEFAULT_USER_AGENT
+    } else {
+        user_agent.trim()
+    };
+    Ok(reqwest::blocking::Client::builder()
+        .user_agent(ua)
+        .danger_accept_invalid_certs(!verify_tls)
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?)
+}
+
 /// 从订阅链接拉取 Clash / mihomo YAML 配置并保存到本地 profiles 目录
-pub fn download_subscription(name: &str, url: &str) -> Result<ProfileItem> {
+pub fn download_subscription(
+    name: &str,
+    url: &str,
+    user_agent: &str,
+    verify_tls: bool,
+) -> Result<ProfileItem> {
     let url = url.trim();
     if url.is_empty() {
         return Err(anyhow!("订阅链接不能为空"));
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("clash-verge/v2.0.0 mihomo/1.19")
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
+    let client = build_sub_client(user_agent, verify_tls)?;
 
     let resp = client
         .get(url)
@@ -93,11 +110,12 @@ pub fn download_subscription(name: &str, url: &str) -> Result<ProfileItem> {
 }
 
 /// 更新已有订阅
-pub fn refresh_subscription(profile: &ProfileItem) -> Result<ProfileItem> {
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("clash-verge/v2.0.0 mihomo/1.19")
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
+pub fn refresh_subscription(
+    profile: &ProfileItem,
+    user_agent: &str,
+    verify_tls: bool,
+) -> Result<ProfileItem> {
+    let client = build_sub_client(user_agent, verify_tls)?;
 
     let resp = client.get(&profile.url).send()?;
     if !resp.status().is_success() {

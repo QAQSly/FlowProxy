@@ -60,6 +60,7 @@ pub struct FlowProxyApp {
     conn_search_input: Entity<InputState>,
     mixed_port_input: Entity<InputState>,
     controller_port_input: Entity<InputState>,
+    user_agent_input: Entity<InputState>,
 }
 
 impl FlowProxyApp {
@@ -97,6 +98,14 @@ impl FlowProxyApp {
             s.set_value(ctrl_port_str, window, cx);
             s
         });
+        let ua_init = settings.user_agent.clone();
+        let user_agent_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("默认 (clash-verge/v2.0.0 mihomo/1.19)");
+            if !ua_init.is_empty() {
+                s.set_value(ua_init, window, cx);
+            }
+            s
+        });
 
         let resolved_core = MihomoManager::resolve_binary(&settings);
 
@@ -126,6 +135,7 @@ impl FlowProxyApp {
             conn_search_input,
             mixed_port_input,
             controller_port_input,
+            user_agent_input,
         };
 
         // 如果系统里已有正在运行的 mihomo 控制器，启动时自动读取一次快照
@@ -556,10 +566,12 @@ impl FlowProxyApp {
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
 
+        let ua = self.settings.user_agent.clone();
+        let verify_tls = self.settings.verify_tls;
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let res = bg
-                .spawn(async move { download_subscription(&name, &url) })
+                .spawn(async move { download_subscription(&name, &url, &ua, verify_tls) })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
@@ -3059,12 +3071,16 @@ impl FlowProxyApp {
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let pr = prof_refresh.clone();
+                                            let ua = this.settings.user_agent.clone();
+                                            let verify_tls = this.settings.verify_tls;
                                             let bg = cx.background_executor().clone();
                                             this.busy_text = Some(format!("正在更新 {}...", pr.name));
                                             cx.notify();
                                             cx.spawn(async move |this, cx| {
                                                 let res = bg
-                                                    .spawn(async move { refresh_subscription(&pr) })
+                                                    .spawn(async move {
+                                                        refresh_subscription(&pr, &ua, verify_tls)
+                                                    })
                                                     .await;
                                                 let _ = this.update(cx, |app, cx| {
                                                     app.busy_text = None;
@@ -3307,6 +3323,176 @@ impl FlowProxyApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_mihomo_path(cx);
                                 })),
+                            ),
+                    ),
+            )
+            // 请求设置（用户代理 User-Agent + 校验 TLS 证书）
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.on_surface)
+                            .child("请求"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.on_surface)
+                                            .child("用户代理 (User-Agent)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.on_surface_variant)
+                                            .child(if self.settings.user_agent.trim().is_empty() {
+                                                "当前：默认".to_string()
+                                            } else {
+                                                format!("当前：{}", self.settings.user_agent)
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.user_agent_input).cleanable(true)),
+                                    )
+                                    .child(
+                                        m3_button(
+                                            "btn-save-ua",
+                                            "保存",
+                                            Some(IconName::Check),
+                                            M3ButtonStyle::Tonal,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.user_agent = this
+                                                .user_agent_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            this.persist();
+                                            this.set_toast("已保存用户代理 (User-Agent)", false);
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                [
+                                    ("", "默认"),
+                                    ("clash.meta", "clash.meta"),
+                                    ("FlClash/v0.8", "FlClash"),
+                                    ("mihomo/1.19", "mihomo"),
+                                ]
+                                .into_iter()
+                                .fold(div().flex().flex_wrap().gap(px(6.)), |row, (val, label)| {
+                                    let active = self.settings.user_agent.trim() == val;
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!("ua-preset-{}", label)))
+                                            .cursor_pointer()
+                                            .px(px(12.))
+                                            .py(px(4.))
+                                            .rounded_full()
+                                            .bg(if active {
+                                                p.secondary_container
+                                            } else {
+                                                p.surface_container_low
+                                            })
+                                            .text_color(if active {
+                                                p.on_secondary_container
+                                            } else {
+                                                p.on_surface_variant
+                                            })
+                                            .text_size(px(11.))
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.settings.user_agent = val.to_string();
+                                                this.user_agent_input.update(cx, |s, cx| {
+                                                    s.set_value(val.to_string(), window, cx)
+                                                });
+                                                this.persist();
+                                                this.set_toast(
+                                                    format!("用户代理已设为：{}", label),
+                                                    false,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(1.))
+                            .w_full()
+                            .bg(p.outline_variant.opacity(0.35)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .text_color(p.on_surface)
+                                            .child("校验 TLS 证书"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(if self.settings.verify_tls {
+                                                p.on_surface_variant
+                                            } else {
+                                                p.warning
+                                            })
+                                            .child("关闭证书校验后，订阅和备份可能遭中间人攻击。"),
+                                    ),
+                            )
+                            .child(
+                                m3_switch("set-verify-tls", self.settings.verify_tls, p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.verify_tls = !this.settings.verify_tls;
+                                        this.persist();
+                                        this.set_toast(
+                                            if this.settings.verify_tls {
+                                                "已开启 TLS 证书校验"
+                                            } else {
+                                                "已关闭 TLS 证书校验（仅建议用于自签名订阅）"
+                                            },
+                                            false,
+                                        );
+                                        cx.notify();
+                                    }),
+                                ),
                             ),
                     ),
             )
