@@ -170,12 +170,24 @@ pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
         Value::String("mixed-port".into()),
         Value::Number((settings.mixed_port as u64).into()),
     );
-    root.insert(Value::String("allow-lan".into()), Value::Bool(false));
+    root.insert(
+        Value::String("allow-lan".into()),
+        Value::Bool(settings.allow_lan),
+    );
+    root.insert(Value::String("ipv6".into()), Value::Bool(settings.ipv6));
     root.insert(
         Value::String("mode".into()),
         Value::String(settings.proxy_mode.as_mihomo_str().into()),
     );
-    root.insert(Value::String("log-level".into()), Value::String("info".into()));
+    let log_lvl = if settings.log_level.trim().is_empty() {
+        "info"
+    } else {
+        settings.log_level.trim()
+    };
+    root.insert(
+        Value::String("log-level".into()),
+        Value::String(log_lvl.into()),
+    );
     root.insert(
         Value::String("external-controller".into()),
         Value::String(format!("127.0.0.1:{}", settings.controller_port)),

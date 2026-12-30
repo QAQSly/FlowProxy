@@ -122,3 +122,26 @@ pub fn set_system_proxy(enable: bool, port: u16, bypass: &str) -> Result<()> {
 pub fn set_system_proxy(_enable: bool, _port: u16, _bypass: &str) -> Result<()> {
     Ok(())
 }
+
+/// 开启或关闭 Windows 开机自启动
+#[cfg(windows)]
+pub fn set_auto_start(enable: bool) -> Result<()> {
+    use winreg::RegKey;
+    use winreg::enums::*;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?;
+    if enable {
+        let exe = std::env::current_exe()?;
+        let val = format!("\"{}\"", exe.to_string_lossy());
+        key.set_value("FlowProxy", &val)?;
+    } else {
+        let _ = key.delete_value("FlowProxy");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_auto_start(_enable: bool) -> Result<()> {
+    Ok(())
+}

@@ -5,12 +5,12 @@ use crate::config::{
 use crate::mihomo::MihomoManager;
 use crate::model::{
     AppExclusionRule, AppRuleKind, AppSettings, ConnectionsSnapshot, DomainExclusionRule,
-    DomainRuleKind, ExclusionMode, ProxyMode, RunningProcess, RuntimeSnapshot, SeedColor,
-    format_bytes,
+    DomainRuleKind, ExclusionMode, ExitIpInfo, LogEntry, ProxyMode, RunningProcess,
+    RuntimeSnapshot, SeedColor, SiteStatus, format_bytes,
 };
 use crate::platform::{
     is_elevated, list_running_processes, pick_directory, pick_executable_file, pick_mihomo_binary,
-    set_system_proxy,
+    set_auto_start, set_system_proxy,
 };
 use crate::ui::theme::M3Palette;
 use crate::ui::widgets::{M3ButtonStyle, delay_colors, m3_badge, m3_button, m3_card, m3_switch, m3_tonal_card, nav_rail_item};
@@ -29,6 +29,7 @@ pub enum NavPage {
     Connections,
     AppRules,
     Profiles,
+    Logs,
     Settings,
 }
 
@@ -41,6 +42,20 @@ pub struct FlowProxyApp {
     auto_refresh_conns: bool,
     expanded_conn_id: Option<String>,
     conn_route_filter: u8, // 0 = 全部, 1 = 仅代理, 2 = 仅直连
+    // 仪表盘实时速率与波形历史（最近 24 个采样点，单位 B/s）
+    last_total_down: u64,
+    last_total_up: u64,
+    down_speed_bps: u64,
+    up_speed_bps: u64,
+    speed_history: Vec<u64>,
+    // 常用网站服务状态 & 出口 IP
+    sites: Vec<SiteStatus>,
+    exit_ip: Option<ExitIpInfo>,
+    // 日志页状态
+    logs: Vec<LogEntry>,
+    log_level_filter: u8, // 0=全部, 1=INFO, 2=WARN, 3=ERROR
+    // 节点页搜索与排序
+    sort_nodes_by_delay: bool,
     selected_group: Option<String>,
     exclusion_tab: u8, // 0 = 应用排除, 1 = 域名排除
     new_domain_kind: DomainRuleKind,
@@ -58,6 +73,8 @@ pub struct FlowProxyApp {
     manual_domain_input: Entity<InputState>,
     proc_search_input: Entity<InputState>,
     conn_search_input: Entity<InputState>,
+    proxy_search_input: Entity<InputState>,
+    log_search_input: Entity<InputState>,
     mixed_port_input: Entity<InputState>,
     controller_port_input: Entity<InputState>,
     user_agent_input: Entity<InputState>,
@@ -86,6 +103,10 @@ impl FlowProxyApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索正在运行的应用或路径..."));
         let conn_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索域名、IP、进程名、规则或出站节点..."));
+        let proxy_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索节点名称或地区（如 香港 / 日本 / 0.1）..."));
+        let log_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索内核日志关键词..."));
         let mixed_port_str = settings.mixed_port.to_string();
         let ctrl_port_str = settings.controller_port.to_string();
         let mixed_port_input = cx.new(|cx| {
@@ -118,6 +139,16 @@ impl FlowProxyApp {
             auto_refresh_conns: true,
             expanded_conn_id: None,
             conn_route_filter: 0,
+            last_total_down: 0,
+            last_total_up: 0,
+            down_speed_bps: 0,
+            up_speed_bps: 0,
+            speed_history: vec![0; 24],
+            sites: SiteStatus::default_sites(),
+            exit_ip: None,
+            logs: Vec::new(),
+            log_level_filter: 0,
+            sort_nodes_by_delay: false,
             selected_group: None,
             exclusion_tab: 0,
             new_domain_kind: DomainRuleKind::DomainSuffix,
@@ -133,6 +164,8 @@ impl FlowProxyApp {
             manual_domain_input,
             proc_search_input,
             conn_search_input,
+            proxy_search_input,
+            log_search_input,
             mixed_port_input,
             controller_port_input,
             user_agent_input,
@@ -172,35 +205,129 @@ impl FlowProxyApp {
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             loop {
-                bg.timer(std::time::Duration::from_millis(1500)).await;
-                let should_poll = this
+                bg.timer(std::time::Duration::from_millis(1200)).await;
+                let poll_info = this
                     .update(cx, |app, _| {
-                        if app.page == NavPage::Connections
-                            && app.auto_refresh_conns
-                            && app.snapshot.core_running
-                        {
-                            Some(app.settings.controller_port)
-                        } else {
-                            None
-                        }
+                        let need_conns = app.snapshot.core_running
+                            && (app.page == NavPage::Dashboard
+                                || (app.page == NavPage::Connections && app.auto_refresh_conns));
+                        let need_logs = app.page == NavPage::Logs;
+                        (
+                            need_conns.then_some(app.settings.controller_port),
+                            need_logs,
+                        )
                     })
-                    .ok()
-                    .flatten();
+                    .ok();
 
-                let Some(port) = should_poll else {
+                let Some((port_opt, need_logs)) = poll_info else {
                     continue;
                 };
 
-                let res = bg
-                    .spawn(async move { MihomoManager::fetch_connections(port) })
-                    .await;
-                if let Ok(conns) = res {
+                if let Some(port) = port_opt {
+                    let res = bg
+                        .spawn(async move { MihomoManager::fetch_connections(port) })
+                        .await;
+                    if let Ok(conns) = res {
+                        let _ = this.update(cx, |app, cx| {
+                            let down_delta = conns.download_total.saturating_sub(app.last_total_down);
+                            let up_delta = conns.upload_total.saturating_sub(app.last_total_up);
+                            if app.last_total_down > 0 || app.last_total_up > 0 {
+                                app.down_speed_bps = (down_delta * 1000) / 1200;
+                                app.up_speed_bps = (up_delta * 1000) / 1200;
+                            } else {
+                                app.down_speed_bps = 0;
+                                app.up_speed_bps = 0;
+                            }
+                            app.last_total_down = conns.download_total;
+                            app.last_total_up = conns.upload_total;
+                            if app.speed_history.len() >= 24 {
+                                app.speed_history.remove(0);
+                            }
+                            app.speed_history.push(app.down_speed_bps + app.up_speed_bps);
+                            app.connections = conns;
+                            cx.notify();
+                        });
+                    }
+                }
+
+                if need_logs {
+                    let logs = bg
+                        .spawn(async move { MihomoManager::read_recent_logs(200) })
+                        .await;
                     let _ = this.update(cx, |app, cx| {
-                        app.connections = conns;
+                        app.logs = logs;
                         cx.notify();
                     });
                 }
             }
+        })
+        .detach();
+    }
+
+    fn check_all_sites(&mut self, cx: &mut Context<Self>) {
+        let port = self.settings.mixed_port;
+        let use_proxy = self.snapshot.core_running;
+        let sites = SiteStatus::default_sites();
+        self.busy_text = Some("正在并发检测常用网站服务状态...".to_string());
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let results = bg
+                .spawn(async move {
+                    MihomoManager::check_sites_connectivity(port, use_proxy, sites)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                let ok_cnt = results.iter().filter(|s| s.ok == Some(true)).count();
+                app.sites = results;
+                app.set_toast(
+                    format!("常用网站检测完成：{}/{} 可正常访问", ok_cnt, app.sites.len()),
+                    false,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn check_exit_ip(&mut self, cx: &mut Context<Self>) {
+        let port = self.settings.mixed_port;
+        let use_proxy = self.snapshot.core_running;
+        self.busy_text = Some("正在查询当前出口 IP...".to_string());
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move { MihomoManager::fetch_exit_ip(port, use_proxy) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                match res {
+                    Ok(info) => {
+                        app.exit_ip = Some(info);
+                        app.set_toast("出口 IP 检测完成", false);
+                    }
+                    Err(e) => app.set_toast(format!("出口 IP 检测失败: {}", e), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_logs_async(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let logs = bg
+                .spawn(async move { MihomoManager::read_recent_logs(200) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.logs = logs;
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -888,7 +1015,7 @@ impl FlowProxyApp {
                     .child(
                         nav_rail_item(
                             "nav-dashboard",
-                            "概览",
+                            "仪表盘",
                             IconName::LayoutDashboard,
                             self.page == NavPage::Dashboard,
                             None,
@@ -959,6 +1086,21 @@ impl FlowProxyApp {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.page = NavPage::Profiles;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        nav_rail_item(
+                            "nav-logs",
+                            "日志",
+                            IconName::File,
+                            self.page == NavPage::Logs,
+                            None,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = NavPage::Logs;
+                            this.refresh_logs_async(cx);
                             cx.notify();
                         })),
                     )
@@ -1139,6 +1281,263 @@ impl FlowProxyApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_core(cx);
                         })),
+                    ),
+            )
+            // 实时速率波形图 + 出口 IP 检测（仪表盘核心双列卡片）
+            .child(
+                div()
+                    .flex()
+                    .gap(px(16.))
+                    // 左卡：实时网速 + 24 秒波形柱状图
+                    .child({
+                        let max_val = self
+                            .speed_history
+                            .iter()
+                            .copied()
+                            .max()
+                            .unwrap_or(1)
+                            .max(1024);
+                        m3_card(p)
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child("实时流量与速率"),
+                                    )
+                                    .child(m3_badge(
+                                        format!("{} 活跃连接", self.connections.connections.len()),
+                                        p.surface_container_low,
+                                        p.on_surface_variant,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(16.))
+                                    .child(
+                                        div()
+                                            .text_size(px(18.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.primary)
+                                            .child(format!("↓ {}/s", format_bytes(self.down_speed_bps))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.on_surface_variant)
+                                            .child(format!("↑ {}/s", format_bytes(self.up_speed_bps))),
+                                    ),
+                            )
+                            // 24 根 M3 圆角波形柱
+                            .child(
+                                div()
+                                    .h(px(48.))
+                                    .w_full()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(4.))
+                                    .children(self.speed_history.iter().map(|&v| {
+                                        let ratio = (v as f32 / max_val as f32).clamp(0.08, 1.0);
+                                        let bar_h = 44.0 * ratio;
+                                        div()
+                                            .flex_1()
+                                            .h(px(bar_h))
+                                            .rounded(px(4.))
+                                            .bg(if v > 0 {
+                                                p.primary.opacity(0.75)
+                                            } else {
+                                                p.surface_container_high
+                                            })
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.on_surface_variant)
+                                    .child(format!(
+                                        "累计下载 {}  ·  累计上传 {}",
+                                        format_bytes(self.connections.download_total),
+                                        format_bytes(self.connections.upload_total)
+                                    )),
+                            )
+                    })
+                    // 右卡：出口 IP 与节点归属地检测
+                    .child(
+                        m3_card(p)
+                            .w(px(320.))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child("出口 IP 检测"),
+                                    )
+                                    .child(
+                                        m3_button(
+                                            "btn-check-ip",
+                                            "检测",
+                                            Some(IconName::RefreshCw),
+                                            M3ButtonStyle::Tonal,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_exit_ip(cx);
+                                        })),
+                                    ),
+                            )
+                            .child(match &self.exit_ip {
+                                Some(info) => div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(18.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child(info.ip.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.primary)
+                                            .child(info.location.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.on_surface_variant)
+                                            .truncate()
+                                            .child(info.isp.clone()),
+                                    )
+                                    .into_any_element(),
+                                None => div()
+                                    .text_size(px(12.))
+                                    .text_color(p.on_surface_variant)
+                                    .child("点击「检测」通过当前代理通道查询真实出口 IP 与归属地")
+                                    .into_any_element(),
+                            }),
+                    ),
+            )
+            // 常用网站服务状态检测卡片
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child("常用网站服务状态"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("通过当前代理端口并发探测主流网站连通性与响应延迟"),
+                                    ),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-check-sites",
+                                    "一键检测",
+                                    Some(IconName::Zap),
+                                    M3ButtonStyle::Tonal,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.check_all_sites(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .children(self.sites.iter().map(|site| {
+                                let (dot_color, badge_txt, badge_bg, badge_fg) = match site.ok {
+                                    Some(true) => {
+                                        let ms = site.latency_ms.unwrap_or(0);
+                                        (
+                                            p.success,
+                                            format!("{} ms", ms),
+                                            p.success_container,
+                                            p.success,
+                                        )
+                                    }
+                                    Some(false) => (
+                                        p.error,
+                                        "不可达".to_string(),
+                                        p.error_container,
+                                        p.error,
+                                    ),
+                                    None => (
+                                        p.outline,
+                                        "未检测".to_string(),
+                                        p.surface_container_high,
+                                        p.on_surface_variant,
+                                    ),
+                                };
+                                div()
+                                    .w(px(176.))
+                                    .px(px(12.))
+                                    .py(px(10.))
+                                    .rounded(px(14.))
+                                    .bg(p.surface_container_low)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(div().size(px(8.)).rounded_full().bg(dot_color))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.on_surface)
+                                                    .child(site.name.clone()),
+                                            ),
+                                    )
+                                    .child(m3_badge(badge_txt, badge_bg, badge_fg))
+                            })),
                     ),
             )
             // 系统代理 & TUN 双模式控制卡（两列网格）
@@ -1449,6 +1848,27 @@ impl FlowProxyApp {
                             .flex()
                             .items_center()
                             .gap(px(8.))
+                            .child(
+                                m3_button(
+                                    "btn-sort-nodes",
+                                    if self.sort_nodes_by_delay {
+                                        "按延迟排序"
+                                    } else {
+                                        "默认排序"
+                                    },
+                                    Some(IconName::SlidersHorizontal),
+                                    if self.sort_nodes_by_delay {
+                                        M3ButtonStyle::Filled
+                                    } else {
+                                        M3ButtonStyle::Outlined
+                                    },
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sort_nodes_by_delay = !this.sort_nodes_by_delay;
+                                    cx.notify();
+                                })),
+                            )
                             .when_some(active_group, |el, grp| {
                                 let gname = grp.name.clone();
                                 el.child(
@@ -1478,6 +1898,8 @@ impl FlowProxyApp {
                             ),
                     ),
             )
+            // 节点搜索框
+            .child(Input::new(&self.proxy_search_input).cleanable(true))
             // 节点网格或空状态
             .child(if !self.snapshot.core_running {
                 m3_tonal_card(p)
@@ -1503,13 +1925,29 @@ impl FlowProxyApp {
             } else if let Some(group) = active_group {
                 let gname = group.name.clone();
                 let current_now = group.now.clone();
+                let search_kw = self.proxy_search_input.read(cx).value().to_lowercase();
+                let mut visible_nodes: Vec<String> = group
+                    .all
+                    .iter()
+                    .filter(|n| search_kw.is_empty() || n.to_lowercase().contains(&search_kw))
+                    .cloned()
+                    .collect();
+                if self.sort_nodes_by_delay {
+                    visible_nodes.sort_by_key(|n| {
+                        self.snapshot
+                            .nodes
+                            .get(n)
+                            .and_then(|info| info.delay_ms)
+                            .unwrap_or(u32::MAX)
+                    });
+                }
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(12.))
-                    .children(group.all.iter().enumerate().map(|(idx, node_name)| {
-                        let is_selected = node_name == &current_now;
-                        let node_info = self.snapshot.nodes.get(node_name);
+                    .children(visible_nodes.into_iter().enumerate().map(|(idx, node_name)| {
+                        let is_selected = node_name == current_now;
+                        let node_info = self.snapshot.nodes.get(&node_name);
                         let ptype = node_info
                             .map(|n| n.node_type.clone())
                             .unwrap_or_else(|| "Proxy".to_string());
@@ -3138,6 +3576,145 @@ impl FlowProxyApp {
             })
     }
 
+    fn render_logs(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let kw = self.log_search_input.read(cx).value().to_lowercase();
+        let filtered: Vec<&LogEntry> = self
+            .logs
+            .iter()
+            .filter(|e| {
+                let lvl_ok = match self.log_level_filter {
+                    1 => e.level == "INFO",
+                    2 => e.level == "WARNING" || e.level == "WARN",
+                    3 => e.level == "ERROR" || e.level == "FATAL",
+                    _ => true,
+                };
+                if !lvl_ok {
+                    return false;
+                }
+                kw.is_empty()
+                    || e.message.to_lowercase().contains(&kw)
+                    || e.level.to_lowercase().contains(&kw)
+            })
+            .take(150)
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .child(Input::new(&self.log_search_input).cleanable(true)),
+                    )
+                    .child(
+                        [(0u8, "全部"), (1u8, "INFO"), (2u8, "WARN"), (3u8, "ERROR")]
+                            .into_iter()
+                            .fold(div().flex().gap(px(6.)), |row, (val, label)| {
+                                let active = self.log_level_filter == val;
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!("log-lvl-{}", val)))
+                                        .cursor_pointer()
+                                        .px(px(12.))
+                                        .py(px(6.))
+                                        .rounded_full()
+                                        .bg(if active {
+                                            p.secondary_container
+                                        } else {
+                                            p.surface_container_low
+                                        })
+                                        .text_color(if active {
+                                            p.on_secondary_container
+                                        } else {
+                                            p.on_surface_variant
+                                        })
+                                        .text_size(px(12.))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.log_level_filter = val;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        m3_button(
+                            "btn-refresh-logs",
+                            "刷新日志",
+                            Some(IconName::RefreshCw),
+                            M3ButtonStyle::Outlined,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_logs_async(cx);
+                        })),
+                    ),
+            )
+            .child(if filtered.is_empty() {
+                m3_tonal_card(p)
+                    .py(px(40.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(p.on_surface_variant)
+                            .child("暂无匹配的内核日志"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(filtered.into_iter().map(|entry| {
+                        let (bg, fg) = match entry.level.as_str() {
+                            "ERROR" | "FATAL" => (p.error_container, p.error),
+                            "WARNING" | "WARN" => (p.warning_container, p.warning),
+                            _ => (p.secondary_container, p.on_secondary_container),
+                        };
+                        div()
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(12.))
+                            .bg(p.surface_container_lowest)
+                            .border_1()
+                            .border_color(p.outline_variant.opacity(0.4))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(m3_badge(entry.level.clone(), bg, fg))
+                            .when(!entry.time.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.on_surface_variant)
+                                        .child(entry.time.clone()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(p.on_surface)
+                                    .truncate()
+                                    .child(entry.message.clone()),
+                            )
+                    }))
+                    .into_any_element()
+            })
+    }
+
     fn render_settings(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let resolved_core = self.resolved_core.as_ref();
 
@@ -3323,6 +3900,177 @@ impl FlowProxyApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_mihomo_path(cx);
                                 })),
+                            ),
+                    ),
+            )
+            // 常规设置（开机自启 / 局域网共享 / IPv6 / 日志级别）
+            .child(
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.on_surface)
+                            .child("常规"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .text_color(p.on_surface)
+                                            .child("开机自启"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("登录 Windows 时自动运行 FlowProxy"),
+                                    ),
+                            )
+                            .child(
+                                m3_switch("set-auto-start", self.settings.auto_start, p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let next = !this.settings.auto_start;
+                                        match set_auto_start(next) {
+                                            Ok(()) => {
+                                                this.settings.auto_start = next;
+                                                this.persist();
+                                                this.set_toast(
+                                                    if next {
+                                                        "已开启开机自启"
+                                                    } else {
+                                                        "已关闭开机自启"
+                                                    },
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                this.set_toast(format!("设置开机自启失败: {}", e), true);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .text_color(p.on_surface)
+                                            .child("允许局域网连接 (allow-lan)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("允许同一局域网内的手机或其他设备通过本机端口代理"),
+                                    ),
+                            )
+                            .child(
+                                m3_switch("set-allow-lan", self.settings.allow_lan, p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.allow_lan = !this.settings.allow_lan;
+                                        this.reload_or_save_runtime("已更新局域网共享设置", cx);
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .text_color(p.on_surface)
+                                            .child("IPv6 支持"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("开启后内核允许处理并转发 IPv6 流量"),
+                                    ),
+                            )
+                            .child(
+                                m3_switch("set-ipv6", self.settings.ipv6, p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.ipv6 = !this.settings.ipv6;
+                                        this.reload_or_save_runtime("已更新 IPv6 设置", cx);
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(p.on_surface)
+                                    .child("内核日志级别"),
+                            )
+                            .child(
+                                ["debug", "info", "warning", "error", "silent"]
+                                    .into_iter()
+                                    .fold(div().flex().gap(px(6.)), |row, lvl| {
+                                        let active = self.settings.log_level == lvl;
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!("set-loglvl-{}", lvl)))
+                                                .cursor_pointer()
+                                                .px(px(12.))
+                                                .py(px(5.))
+                                                .rounded_full()
+                                                .bg(if active {
+                                                    p.secondary_container
+                                                } else {
+                                                    p.surface_container_low
+                                                })
+                                                .text_color(if active {
+                                                    p.on_secondary_container
+                                                } else {
+                                                    p.on_surface_variant
+                                                })
+                                                .text_size(px(11.))
+                                                .child(lvl)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings.log_level = lvl.to_string();
+                                                    this.reload_or_save_runtime("已更新日志级别", cx);
+                                                })),
+                                        )
+                                    }),
                             ),
                     ),
             )
@@ -3578,11 +4326,12 @@ impl Render for FlowProxyApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let page_title = match self.page {
-            NavPage::Dashboard => "概览",
+            NavPage::Dashboard => "仪表盘",
             NavPage::Proxies => "节点选择",
             NavPage::Connections => "请求概览",
             NavPage::AppRules => "排除规则",
             NavPage::Profiles => "订阅管理",
+            NavPage::Logs => "内核日志",
             NavPage::Settings => "设置",
         };
 
@@ -3678,6 +4427,7 @@ impl Render for FlowProxyApp {
                                 NavPage::Profiles => {
                                     self.render_profiles(&p, cx).into_any_element()
                                 }
+                                NavPage::Logs => self.render_logs(&p, cx).into_any_element(),
                                 NavPage::Settings => {
                                     self.render_settings(&p, cx).into_any_element()
                                 }

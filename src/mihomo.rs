@@ -1,7 +1,7 @@
 use crate::config::{app_data_dir, generate_runtime_config};
 use crate::model::{
-    AppSettings, ConnectionItem, ConnectionsSnapshot, ProxyGroup, ProxyMode, ProxyNode,
-    RuntimeSnapshot,
+    AppSettings, ConnectionItem, ConnectionsSnapshot, ExitIpInfo, LogEntry, ProxyGroup, ProxyMode,
+    ProxyNode, RuntimeSnapshot, SiteStatus,
 };
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
@@ -631,6 +631,132 @@ impl MihomoManager {
             return Err(anyhow!("断开连接失败: {}", resp.status()));
         }
         Ok(())
+    }
+
+    /// 并发检测常用网站连通性与延迟（内核运行时走本机 mixed-port 代理实测）
+    pub fn check_sites_connectivity(
+        proxy_port: u16,
+        use_proxy: bool,
+        sites: Vec<SiteStatus>,
+    ) -> Vec<SiteStatus> {
+        let mut handles = Vec::with_capacity(sites.len());
+        for site in sites {
+            handles.push(std::thread::spawn(move || {
+                let mut builder = reqwest::blocking::Client::builder()
+                    .user_agent("Mozilla/5.0 FlowProxy/0.2")
+                    .timeout(Duration::from_secs(5));
+                if use_proxy {
+                    if let Ok(p) = reqwest::Proxy::all(format!("http://127.0.0.1:{}", proxy_port)) {
+                        builder = builder.proxy(p);
+                    }
+                }
+                let start = std::time::Instant::now();
+                let res = builder.build().and_then(|c| c.get(&site.url).send());
+                match res {
+                    Ok(resp) if resp.status().as_u16() < 500 => SiteStatus {
+                        ok: Some(true),
+                        latency_ms: Some(start.elapsed().as_millis() as u32),
+                        ..site
+                    },
+                    _ => SiteStatus {
+                        ok: Some(false),
+                        latency_ms: None,
+                        ..site
+                    },
+                }
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    }
+
+    /// 查询当前出口 IP 与归属地（内核运行时走本机 mixed-port 代理）
+    pub fn fetch_exit_ip(proxy_port: u16, use_proxy: bool) -> Result<ExitIpInfo> {
+        let mut builder = reqwest::blocking::Client::builder()
+            .user_agent("FlowProxy/0.2")
+            .timeout(Duration::from_secs(6));
+        if use_proxy {
+            let p = reqwest::Proxy::all(format!("http://127.0.0.1:{}", proxy_port))?;
+            builder = builder.proxy(p);
+        }
+        let client = builder.build()?;
+        let json: Value = client
+            .get("http://ip-api.com/json/?lang=zh-CN")
+            .send()?
+            .json()?;
+
+        let ip = json
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("未知")
+            .to_string();
+        let country = json
+            .get("country")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let city = json.get("city").and_then(|v| v.as_str()).unwrap_or("");
+        let location = if !country.is_empty() && !city.is_empty() {
+            format!("{} · {}", country, city)
+        } else if !country.is_empty() {
+            country.to_string()
+        } else {
+            "未知地区".to_string()
+        };
+        let isp = json
+            .get("isp")
+            .and_then(|v| v.as_str())
+            .unwrap_or("未知运营商")
+            .to_string();
+
+        Ok(ExitIpInfo { ip, location, isp })
+    }
+
+    /// 读取并解析最近 N 条内核日志
+    pub fn read_recent_logs(max_lines: usize) -> Vec<LogEntry> {
+        let Ok(content) = std::fs::read_to_string(Self::core_log_path()) else {
+            return Vec::new();
+        };
+        let lines: Vec<&str> = content.lines().rev().take(max_lines).collect();
+        lines
+            .into_iter()
+            .map(|line| parse_log_line(line))
+            .collect()
+    }
+}
+
+fn parse_log_line(line: &str) -> LogEntry {
+    let time = extract_kv(line, "time=")
+        .map(|s| {
+            // 只保留 HH:MM:SS 部分，界面更干净
+            if let Some(idx) = s.find('T') {
+                s[idx + 1..].chars().take(8).collect()
+            } else {
+                s
+            }
+        })
+        .unwrap_or_default();
+    let level = extract_kv(line, "level=")
+        .unwrap_or_else(|| "info".to_string())
+        .to_uppercase();
+    let message = extract_kv(line, "msg=").unwrap_or_else(|| line.to_string());
+    LogEntry {
+        level,
+        time,
+        message,
+    }
+}
+
+fn extract_kv(line: &str, key: &str) -> Option<String> {
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        Some(after_quote[..end].to_string())
+    } else {
+        let end = rest.find(' ').unwrap_or(rest.len());
+        Some(rest[..end].to_string())
     }
 }
 

@@ -197,6 +197,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub dark_mode: bool,
@@ -206,6 +210,14 @@ pub struct AppSettings {
     pub proxy_mode: ProxyMode,
     pub system_proxy: bool,
     pub tun_enabled: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub ipv6: bool,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
     pub mihomo_path: String,
     pub bypass_domains: String,
     #[serde(default)]
@@ -230,6 +242,10 @@ impl Default for AppSettings {
             proxy_mode: ProxyMode::Rule,
             system_proxy: false,
             tun_enabled: false,
+            auto_start: false,
+            allow_lan: false,
+            ipv6: false,
+            log_level: "info".to_string(),
             mihomo_path: String::new(),
             bypass_domains: "localhost;127.*;10.*;172.16.*;192.168.*;<local>".to_string(),
             user_agent: String::new(),
@@ -336,6 +352,77 @@ pub struct ConnectionsSnapshot {
     pub upload_total: u64,
     pub download_total: u64,
     pub connections: Vec<ConnectionItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SiteStatus {
+    pub name: String,
+    pub url: String,
+    pub ok: Option<bool>,
+    pub latency_ms: Option<u32>,
+}
+
+impl SiteStatus {
+    pub fn default_sites() -> Vec<Self> {
+        vec![
+            Self {
+                name: "Google".into(),
+                url: "https://www.google.com/generate_204".into(),
+                ok: None,
+                latency_ms: None,
+            },
+            Self {
+                name: "GitHub".into(),
+                url: "https://github.com".into(),
+                ok: None,
+                latency_ms: None,
+            },
+            Self {
+                name: "YouTube".into(),
+                url: "https://www.youtube.com/generate_204".into(),
+                ok: None,
+                latency_ms: None,
+            },
+            Self {
+                name: "ChatGPT".into(),
+                url: "https://chatgpt.com".into(),
+                ok: None,
+                latency_ms: None,
+            },
+            Self {
+                name: "Cloudflare".into(),
+                url: "https://1.1.1.1/cdn-cgi/trace".into(),
+                ok: None,
+                latency_ms: None,
+            },
+            Self {
+                name: "Bilibili".into(),
+                url: "https://www.bilibili.com".into(),
+                ok: None,
+                latency_ms: None,
+            },
+            Self {
+                name: "Baidu".into(),
+                url: "https://www.baidu.com".into(),
+                ok: None,
+                latency_ms: None,
+            },
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExitIpInfo {
+    pub ip: String,
+    pub location: String,
+    pub isp: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub level: String,
+    pub time: String,
+    pub message: String,
 }
 
 pub fn format_bytes(bytes: u64) -> String {
