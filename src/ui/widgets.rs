@@ -165,11 +165,11 @@ pub fn nav_rail_item(
         .id(id)
         .cursor_pointer()
         .w_full()
-        .py(px(6.))
+        .py(px(4.))
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(4.))
+        .gap(px(3.))
         .child(
             div()
                 .relative()

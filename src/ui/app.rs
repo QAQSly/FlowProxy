@@ -985,33 +985,38 @@ impl FlowProxyApp {
             .bg(p.surface_container_low)
             .border_r_1()
             .border_color(p.outline_variant.opacity(0.35))
-            .py(px(20.))
-            .px(px(8.))
+            .py(px(14.))
+            .px(px(6.))
             .flex()
             .flex_col()
             .items_center()
-            .justify_between()
+            .gap(px(10.))
+            // 顶部品牌标识（固定不滚动）
             .child(
                 div()
+                    .flex_shrink_0()
+                    .size(px(44.))
+                    .rounded(px(14.))
+                    .bg(p.primary_container)
+                    .text_color(p.on_primary_container)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(20.))
+                    .child(IconName::Shield),
+            )
+            // 中间导航菜单列表（支持窗口变矮时丝滑上下滚动）
+            .child(
+                div()
+                    .id("nav-rail-scroll")
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(14.))
-                    // 品牌标识（M3 FAB 风格图标）
-                    .child(
-                        div()
-                            .size(px(48.))
-                            .rounded(px(16.))
-                            .bg(p.primary_container)
-                            .text_color(p.on_primary_container)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(22.))
-                            .child(IconName::Shield),
-                    )
-                    .child(div().h(px(6.)))
+                    .gap(px(4.))
                     .child(
                         nav_rail_item(
                             "nav-dashboard",
@@ -1119,25 +1124,30 @@ impl FlowProxyApp {
                         })),
                     ),
             )
-            // 底部快捷控制：明暗主题 + 内核电源按钮
+            // 底部快捷控制：明暗主题 + 内核电源按钮（固定不滚动）
             .child(
                 div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(p.outline_variant.opacity(0.3))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(
                         div()
                             .id("quick-theme-toggle")
                             .cursor_pointer()
-                            .size(px(40.))
+                            .size(px(36.))
                             .rounded_full()
                             .bg(p.surface_container_high)
                             .text_color(p.on_surface_variant)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(16.))
+                            .text_size(px(15.))
                             .child(if self.settings.dark_mode {
                                 IconName::Sun
                             } else {
@@ -1154,14 +1164,14 @@ impl FlowProxyApp {
                         div()
                             .id("quick-power-btn")
                             .cursor_pointer()
-                            .size(px(48.))
-                            .rounded(px(16.))
+                            .size(px(44.))
+                            .rounded(px(14.))
                             .bg(if is_running { p.success_container } else { p.primary })
                             .text_color(if is_running { p.success } else { p.on_primary })
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(20.))
+                            .text_size(px(18.))
                             .child(IconName::Power)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_core(cx);
