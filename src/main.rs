@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod mcp;
 mod mihomo;
 mod model;
 mod platform;
@@ -68,6 +69,12 @@ impl AssetSource for FlowAssets {
 }
 
 fn main() {
+    // 支持 `FlowProxy-windows-x64.exe --mcp` 作为标准 MCP (stdio) 服务端运行，供 AI 客户端调用
+    if std::env::args().any(|a| a == "--mcp") {
+        mcp::run_stdio_server();
+        return;
+    }
+
     gpui_kit::application()
         .with_assets(FlowAssets)
         .run(|cx| {

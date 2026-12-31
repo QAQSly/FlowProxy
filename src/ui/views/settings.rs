@@ -207,6 +207,71 @@ impl FlowProxyApp {
                             ),
                     ),
             )
+            // AI / MCP 集成配置
+            .child({
+                let exe_path = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| "FlowProxy-windows-x64.exe".to_string());
+                let mcp_snippet = format!(
+                    "{{\n  \"mcpServers\": {{\n    \"flowproxy\": {{\n      \"command\": \"{}\",\n      \"args\": [\"--mcp\"]\n    }}\n  }}\n}}",
+                    exe_path
+                );
+                let snippet_copy = mcp_snippet.clone();
+                m3_card(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.on_surface)
+                                            .child("AI / MCP 集成"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.on_surface_variant)
+                                            .child("让 Antigravity / Cursor / Claude / Codex 直接控制代理、选最快节点与管理排除规则"),
+                                    ),
+                            )
+                            .child(
+                                m3_button(
+                                    "btn-copy-mcp-cfg",
+                                    "复制 MCP 配置",
+                                    Some(IconName::Check),
+                                    M3ButtonStyle::Tonal,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                        snippet_copy.clone(),
+                                    ));
+                                    this.set_toast("已复制 MCP 配置 JSON 到剪贴板", false);
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(12.))
+                            .bg(p.surface_container_low)
+                            .p(px(12.))
+                            .text_size(px(11.))
+                            .text_color(p.on_surface_variant)
+                            .child(mcp_snippet),
+                    )
+            })
             // 跨端同步与配置备份（局域网扫码 + 本地 JSON 导入/导出）
             .child(
                 m3_card(p)
