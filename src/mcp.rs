@@ -445,12 +445,23 @@ fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
                 "directory" => AppRuleKind::Directory,
                 _ => AppRuleKind::ProcessName,
             };
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
             let mut settings = load_settings();
-            if !settings
+            if let Some(existing) = settings
                 .app_exclusions
-                .iter()
-                .any(|r| r.pattern.eq_ignore_ascii_case(pattern) && r.kind == kind)
+                .iter_mut()
+                .find(|r| r.pattern.eq_ignore_ascii_case(pattern) && r.kind == kind)
             {
+                existing.target = target.clone();
+                existing.enabled = true;
+                save_settings(&settings).map_err(|e| e.to_string())?;
+                reload_if_running(&settings)?;
+            } else {
                 settings.app_exclusions.insert(
                     0,
                     AppExclusionRule {
@@ -460,12 +471,14 @@ fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
                         kind,
                         enabled: true,
                         note: "通过 MCP 添加".to_string(),
+                        target: target.clone(),
                     },
                 );
                 save_settings(&settings).map_err(|e| e.to_string())?;
                 reload_if_running(&settings)?;
             }
-            Ok(format!("已将应用 [{}] ({}) 加入排除列表并生效", pattern, kind.label()))
+            let tgt_desc = if target.is_empty() { "DIRECT" } else { target.as_str() };
+            Ok(format!("已将应用 [{}] ({}) 路由至 [{}] 并生效", pattern, kind.label(), tgt_desc))
         }
         "add_domain_exclusion" => {
             let pattern = args
@@ -480,12 +493,23 @@ fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
                 "domain_keyword" => DomainRuleKind::DomainKeyword,
                 _ => DomainRuleKind::DomainSuffix,
             };
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
             let mut settings = load_settings();
-            if !settings
+            if let Some(existing) = settings
                 .domain_exclusions
-                .iter()
-                .any(|r| r.pattern.eq_ignore_ascii_case(&pattern) && r.kind == kind)
+                .iter_mut()
+                .find(|r| r.pattern.eq_ignore_ascii_case(&pattern) && r.kind == kind)
             {
+                existing.target = target.clone();
+                existing.enabled = true;
+                save_settings(&settings).map_err(|e| e.to_string())?;
+                reload_if_running(&settings)?;
+            } else {
                 settings.domain_exclusions.insert(
                     0,
                     DomainExclusionRule {
@@ -494,12 +518,14 @@ fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
                         kind,
                         enabled: true,
                         note: "通过 MCP 添加".to_string(),
+                        target: target.clone(),
                     },
                 );
                 save_settings(&settings).map_err(|e| e.to_string())?;
                 reload_if_running(&settings)?;
             }
-            Ok(format!("已将域名 [{}] ({}) 加入排除列表并生效", pattern, kind.label()))
+            let tgt_desc = if target.is_empty() { "DIRECT" } else { target.as_str() };
+            Ok(format!("已将域名 [{}] ({}) 路由至 [{}] 并生效", pattern, kind.label(), tgt_desc))
         }
         "check_network" => {
             let settings = load_settings();

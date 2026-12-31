@@ -99,9 +99,17 @@ pub struct DomainExclusionRule {
     pub kind: DomainRuleKind,
     pub enabled: bool,
     pub note: String,
+    /// 自定义目标出口（空字符串表示跟随默认黑/白名单行为；可填 DIRECT / REJECT / 智能择优组 / 策略组 / 节点名）
+    #[serde(default)]
+    pub target: String,
 }
 
 impl DomainExclusionRule {
+    pub fn resolved_target<'a>(&'a self, default_target: &'a str) -> &'a str {
+        let t = self.target.trim();
+        if t.is_empty() { default_target } else { t }
+    }
+
     pub fn to_mihomo_rule(&self, target: &str) -> String {
         let p = self.pattern.trim();
         match self.kind {
@@ -172,9 +180,17 @@ pub struct AppExclusionRule {
     pub kind: AppRuleKind,
     pub enabled: bool,
     pub note: String,
+    /// 自定义目标出口（空字符串表示跟随默认黑/白名单行为；可填 DIRECT / REJECT / 智能择优组 / 策略组 / 节点名）
+    #[serde(default)]
+    pub target: String,
 }
 
 impl AppExclusionRule {
+    pub fn resolved_target<'a>(&'a self, default_target: &'a str) -> &'a str {
+        let t = self.target.trim();
+        if t.is_empty() { default_target } else { t }
+    }
+
     /// 生成 mihomo 兼容的规则字符串
     pub fn to_mihomo_rule(&self, target: &str) -> String {
         match self.kind {
@@ -332,6 +348,7 @@ impl Default for AppSettings {
                     kind: AppRuleKind::ProcessName,
                     enabled: true,
                     note: "常用国内通讯软件直连".to_string(),
+                    target: String::new(),
                 },
                 AppExclusionRule {
                     id: "preset-qq".to_string(),
@@ -340,6 +357,7 @@ impl Default for AppSettings {
                     kind: AppRuleKind::ProcessName,
                     enabled: true,
                     note: "常用国内通讯软件直连".to_string(),
+                    target: String::new(),
                 },
                 AppExclusionRule {
                     id: "preset-thunder".to_string(),
@@ -348,6 +366,7 @@ impl Default for AppSettings {
                     kind: AppRuleKind::ProcessName,
                     enabled: false,
                     note: "大流量下载避免消耗节点流量".to_string(),
+                    target: String::new(),
                 },
             ],
             domain_exclusions: vec![
@@ -357,6 +376,7 @@ impl Default for AppSettings {
                     kind: DomainRuleKind::DomainSuffix,
                     enabled: true,
                     note: "局域网本地域名直连".to_string(),
+                    target: String::new(),
                 },
             ],
             smart_groups: Vec::new(),

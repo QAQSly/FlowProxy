@@ -87,6 +87,7 @@ pub fn merge_payload_into_settings(
                 kind: DomainRuleKind::DomainSuffix,
                 enabled: true,
                 note: "从配置备份同步".to_string(),
+                target: String::new(),
             });
             added_domains += 1;
         }

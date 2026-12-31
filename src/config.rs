@@ -417,23 +417,27 @@ pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
     let mut merged_rules: Vec<Value> = Vec::new();
     match settings.exclusion_mode {
         ExclusionMode::Blacklist => {
-            // 黑名单：勾选的应用与域名强制 DIRECT，放在所有订阅规则之前
+            // 黑名单：勾选的应用与域名默认 DIRECT；若指定了自定义出口（如“美国最快”/“全局最快”），则精确分流到该组
             for rule in settings.app_exclusions.iter().filter(|r| r.enabled) {
-                merged_rules.push(Value::String(rule.to_mihomo_rule("DIRECT")));
+                let tgt = rule.resolved_target("DIRECT");
+                merged_rules.push(Value::String(rule.to_mihomo_rule(tgt)));
             }
             for rule in settings.domain_exclusions.iter().filter(|r| r.enabled) {
-                merged_rules.push(Value::String(rule.to_mihomo_rule("DIRECT")));
+                let tgt = rule.resolved_target("DIRECT");
+                merged_rules.push(Value::String(rule.to_mihomo_rule(tgt)));
             }
             merged_rules.extend(existing_rules);
         }
         ExclusionMode::Whitelist => {
-            // 白名单：找到第一个非 DIRECT/REJECT 的代理组，仅勾选的应用/域名走该组，其余全部 DIRECT
+            // 白名单：找到第一个非 DIRECT/REJECT 的代理组，默认走该组（或规则自定义出口），其余全部 DIRECT
             let default_group = find_primary_proxy_group(&root).unwrap_or_else(|| "PROXY".to_string());
             for rule in settings.app_exclusions.iter().filter(|r| r.enabled) {
-                merged_rules.push(Value::String(rule.to_mihomo_rule(&default_group)));
+                let tgt = rule.resolved_target(&default_group);
+                merged_rules.push(Value::String(rule.to_mihomo_rule(tgt)));
             }
             for rule in settings.domain_exclusions.iter().filter(|r| r.enabled) {
-                merged_rules.push(Value::String(rule.to_mihomo_rule(&default_group)));
+                let tgt = rule.resolved_target(&default_group);
+                merged_rules.push(Value::String(rule.to_mihomo_rule(tgt)));
             }
             merged_rules.push(Value::String("MATCH,DIRECT".into()));
         }

@@ -5,8 +5,8 @@ use crate::config::{
 use crate::mihomo::MihomoManager;
 use crate::model::{
     AppExclusionRule, AppRuleKind, AppSettings, ConnectionsSnapshot, DomainExclusionRule,
-    DomainRuleKind, ExitIpInfo, LogEntry, ProxyMode, RunningProcess, RuntimeSnapshot, SiteStatus,
-    SmartAutoGroup, UpdateInfo,
+    DomainRuleKind, ExclusionMode, ExitIpInfo, LogEntry, ProxyMode, RunningProcess, RuntimeSnapshot,
+    SiteStatus, SmartAutoGroup, UpdateInfo,
 };
 use crate::platform::{
     is_elevated, list_running_processes, pick_directory, pick_executable_file, pick_mihomo_binary,
@@ -66,8 +66,10 @@ pub struct FlowProxyApp {
     pub(crate) show_smart_group_panel: bool,
     pub(crate) new_sg_interval: u32,
     pub(crate) selected_group: Option<String>,
-    pub(crate) exclusion_tab: u8, // 0 = 应用排除, 1 = 域名排除
+    pub(crate) exclusion_tab: u8, // 0 = 应用分流, 1 = 域名分流
     pub(crate) new_domain_kind: DomainRuleKind,
+    pub(crate) new_rule_target: String,
+    pub(crate) editing_target_rule_id: Option<String>,
     pub(crate) running_processes: Vec<RunningProcess>,
     pub(crate) show_process_picker: bool,
     pub(crate) is_admin: bool,
@@ -170,6 +172,8 @@ impl FlowProxyApp {
             selected_group: None,
             exclusion_tab: 0,
             new_domain_kind: DomainRuleKind::DomainSuffix,
+            new_rule_target: String::new(),
+            editing_target_rule_id: None,
             running_processes: Vec::new(),
             show_process_picker: false,
             is_admin: false,
@@ -1227,9 +1231,51 @@ impl FlowProxyApp {
                 kind,
                 enabled: true,
                 note,
+                target: self.new_rule_target.clone(),
             },
         );
-        self.reload_or_save_runtime("已添加应用排除规则", cx);
+        self.reload_or_save_runtime("已添加应用分流规则", cx);
+    }
+
+    /// 收集当前可选的分流目标出口（默认直连/代理 + 智能择优组 + 订阅策略组 + REJECT）
+    pub(crate) fn available_route_targets(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let default_label = if self.settings.exclusion_mode == ExclusionMode::Blacklist {
+            "默认直连 (DIRECT)".to_string()
+        } else {
+            "默认代理组".to_string()
+        };
+        out.push((String::new(), default_label));
+        seen.insert(String::new());
+
+        if self.settings.exclusion_mode == ExclusionMode::Whitelist {
+            out.push(("DIRECT".to_string(), "直连 (DIRECT)".to_string()));
+            seen.insert("DIRECT".to_string());
+        } else {
+            seen.insert("DIRECT".to_string());
+        }
+
+        for sg in self.settings.smart_groups.iter().filter(|g| g.enabled) {
+            if seen.insert(sg.name.clone()) {
+                out.push((sg.name.clone(), format!("⚡ {}", sg.name)));
+            }
+        }
+
+        for g in &self.snapshot.groups {
+            if matches!(g.name.as_str(), "GLOBAL" | "DIRECT" | "REJECT") {
+                continue;
+            }
+            if seen.insert(g.name.clone()) {
+                out.push((g.name.clone(), g.name.clone()));
+            }
+        }
+
+        if seen.insert("REJECT".to_string()) {
+            out.push(("REJECT".to_string(), "拦截 (REJECT)".to_string()));
+        }
+        out
     }
 
     pub(crate) fn add_domain_rule(
@@ -1273,6 +1319,7 @@ impl FlowProxyApp {
                 kind,
                 enabled: true,
                 note,
+                target: self.new_rule_target.clone(),
             },
         );
         self.reload_or_save_runtime("已添加域名排除规则", cx);
