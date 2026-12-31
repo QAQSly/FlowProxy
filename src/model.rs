@@ -113,6 +113,58 @@ impl DomainExclusionRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartAutoGroup {
+    pub id: String,
+    pub name: String,
+    /// 包含关键词（逗号或竖线分隔，留空表示匹配全部节点），如 "美国,US,洛杉矶"
+    pub include_keywords: String,
+    /// 排除关键词（逗号或竖线分隔），如 "剩余,到期,官网"
+    #[serde(default)]
+    pub exclude_keywords: String,
+    /// 自动测速间隔（秒）
+    #[serde(default = "default_interval")]
+    pub interval_secs: u32,
+    /// 切换容差（ms）
+    #[serde(default = "default_tolerance")]
+    pub tolerance_ms: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_interval() -> u32 {
+    180
+}
+
+fn default_tolerance() -> u32 {
+    50
+}
+
+impl SmartAutoGroup {
+    pub fn matches_node(&self, node_name: &str) -> bool {
+        let lower = node_name.to_lowercase();
+        let inc: Vec<String> = self
+            .include_keywords
+            .split([',', '，', '|', ' '])
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !inc.is_empty() && !inc.iter().any(|k| lower.contains(k)) {
+            return false;
+        }
+        let exc: Vec<String> = self
+            .exclude_keywords
+            .split([',', '，', '|', ' '])
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if exc.iter().any(|k| lower.contains(k)) {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppExclusionRule {
     pub id: String,
     pub name: String,
@@ -246,6 +298,8 @@ pub struct AppSettings {
     pub app_exclusions: Vec<AppExclusionRule>,
     #[serde(default)]
     pub domain_exclusions: Vec<DomainExclusionRule>,
+    #[serde(default)]
+    pub smart_groups: Vec<SmartAutoGroup>,
 }
 
 impl Default for AppSettings {
@@ -305,6 +359,7 @@ impl Default for AppSettings {
                     note: "局域网本地域名直连".to_string(),
                 },
             ],
+            smart_groups: Vec::new(),
         }
     }
 }

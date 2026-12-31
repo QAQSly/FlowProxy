@@ -6,7 +6,7 @@ use crate::mihomo::MihomoManager;
 use crate::model::{
     AppExclusionRule, AppRuleKind, AppSettings, ConnectionsSnapshot, DomainExclusionRule,
     DomainRuleKind, ExitIpInfo, LogEntry, ProxyMode, RunningProcess, RuntimeSnapshot, SiteStatus,
-    UpdateInfo,
+    SmartAutoGroup, UpdateInfo,
 };
 use crate::platform::{
     is_elevated, list_running_processes, pick_directory, pick_executable_file, pick_mihomo_binary,
@@ -63,6 +63,8 @@ pub struct FlowProxyApp {
     pub(crate) log_level_filter: u8, // 0=全部, 1=INFO, 2=WARN, 3=ERROR
     // 节点页搜索与排序
     pub(crate) sort_nodes_by_delay: bool,
+    pub(crate) show_smart_group_panel: bool,
+    pub(crate) new_sg_interval: u32,
     pub(crate) selected_group: Option<String>,
     pub(crate) exclusion_tab: u8, // 0 = 应用排除, 1 = 域名排除
     pub(crate) new_domain_kind: DomainRuleKind,
@@ -81,6 +83,9 @@ pub struct FlowProxyApp {
     pub(crate) proc_search_input: Entity<InputState>,
     pub(crate) conn_search_input: Entity<InputState>,
     pub(crate) proxy_search_input: Entity<InputState>,
+    pub(crate) sg_name_input: Entity<InputState>,
+    pub(crate) sg_include_input: Entity<InputState>,
+    pub(crate) sg_exclude_input: Entity<InputState>,
     pub(crate) log_search_input: Entity<InputState>,
     pub(crate) mixed_port_input: Entity<InputState>,
     pub(crate) controller_port_input: Entity<InputState>,
@@ -110,6 +115,12 @@ impl FlowProxyApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索域名、IP、进程名、规则或出站节点..."));
         let proxy_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索节点名称或地区（如 香港 / 日本 / 0.1）..."));
+        let sg_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("择优组名称（如：美国最快）"));
+        let sg_include_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("包含关键词（逗号分隔，如：美国,US,洛杉矶；留空为全部）"));
+        let sg_exclude_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("排除关键词（可选，如：剩余,到期,倍率）"));
         let log_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索内核日志关键词..."));
         let mixed_port_str = settings.mixed_port.to_string();
@@ -154,6 +165,8 @@ impl FlowProxyApp {
             logs: Vec::new(),
             log_level_filter: 0,
             sort_nodes_by_delay: false,
+            show_smart_group_panel: false,
+            new_sg_interval: 180,
             selected_group: None,
             exclusion_tab: 0,
             new_domain_kind: DomainRuleKind::DomainSuffix,
@@ -170,6 +183,9 @@ impl FlowProxyApp {
             proc_search_input,
             conn_search_input,
             proxy_search_input,
+            sg_name_input,
+            sg_include_input,
+            sg_exclude_input,
             log_search_input,
             mixed_port_input,
             controller_port_input,
@@ -924,6 +940,129 @@ impl FlowProxyApp {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn select_fastest_node(
+        &mut self,
+        group_name: String,
+        candidates: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let port = self.settings.controller_port;
+        // 过滤掉 DIRECT / REJECT 与组名本身
+        let targets: Vec<String> = candidates
+            .into_iter()
+            .filter(|n| {
+                !n.eq_ignore_ascii_case("DIRECT")
+                    && !n.eq_ignore_ascii_case("REJECT")
+                    && !self.snapshot.groups.iter().any(|g| &g.name == n)
+            })
+            .collect();
+
+        if targets.is_empty() {
+            self.set_toast("当前筛选下没有可测速的节点", true);
+            cx.notify();
+            return;
+        }
+
+        self.busy_text = Some(format!("正在从 {} 个节点中寻找最快线路...", targets.len()));
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg
+                .spawn(async move {
+                    let mut best: Option<(String, u32)> = None;
+                    for chunk in targets.chunks(8) {
+                        let mut handles = Vec::new();
+                        for name in chunk {
+                            let n = name.clone();
+                            handles.push(std::thread::spawn(move || {
+                                let d = MihomoManager::test_node_delay(port, &n).ok();
+                                (n, d)
+                            }));
+                        }
+                        for h in handles {
+                            if let Ok((name, Some(ms))) = h.join() {
+                                if ms > 0 {
+                                    match &best {
+                                        Some((_, cur_ms)) if ms >= *cur_ms => {}
+                                        _ => best = Some((name, ms)),
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((ref best_name, best_ms)) = best {
+                        let _ = MihomoManager::select_proxy(port, &group_name, best_name);
+                        let snap = MihomoManager::fetch_snapshot(port);
+                        Ok::<(RuntimeSnapshot, String, u32), anyhow::Error>((
+                            snap,
+                            best_name.clone(),
+                            best_ms,
+                        ))
+                    } else {
+                        Err(anyhow::anyhow!("所有候选节点均测速超时"))
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                match res {
+                    Ok((snap, best_name, best_ms)) => {
+                        app.snapshot = snap;
+                        app.set_toast(
+                            format!("已自动切至最快节点：{} ({} ms)", best_name, best_ms),
+                            false,
+                        );
+                    }
+                    Err(e) => app.set_toast(format!("{}", e), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn add_smart_group(
+        &mut self,
+        name: String,
+        include_keywords: String,
+        exclude_keywords: String,
+        interval_secs: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_name = name.trim().to_string();
+        if clean_name.is_empty() {
+            self.set_toast("请输入智能择优组名称", true);
+            cx.notify();
+            return;
+        }
+        if self
+            .settings
+            .smart_groups
+            .iter()
+            .any(|g| g.name.eq_ignore_ascii_case(&clean_name))
+        {
+            self.set_toast(format!("择优组「{}」已存在", clean_name), false);
+            cx.notify();
+            return;
+        }
+        self.settings.smart_groups.insert(
+            0,
+            SmartAutoGroup {
+                id: Uuid::new_v4().to_string(),
+                name: clean_name.clone(),
+                include_keywords: include_keywords.trim().to_string(),
+                exclude_keywords: exclude_keywords.trim().to_string(),
+                interval_secs,
+                tolerance_ms: 50,
+                enabled: true,
+            },
+        );
+        self.reload_or_save_runtime("已添加自定义智能择优组", cx);
     }
 
     pub(crate) fn test_group_delays(&mut self, group_name: String, cx: &mut Context<Self>) {

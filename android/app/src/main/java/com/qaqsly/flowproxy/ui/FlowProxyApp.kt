@@ -342,6 +342,40 @@ fun FlowProxyApp(
                                     snackbarMsg = "延迟测速完成"
                                 }
                             }
+                        },
+                        onPickFastest = { group, candidates ->
+                            snackbarMsg = "正在从 ${candidates.size} 个节点中选最快..."
+                            scope.launch(Dispatchers.IO) {
+                                val groupNames = snapshot.groups.map { it.name }.toSet()
+                                val valid = candidates.filter {
+                                    !it.equals("DIRECT", true) && !it.equals("REJECT", true) && it !in groupNames
+                                }
+                                var bestName: String? = null
+                                var bestMs = Int.MAX_VALUE
+                                valid.chunked(6).forEach { chunk ->
+                                    val results = chunk.map { n ->
+                                        async { n to MihomoCore.testNodeDelay(settings.controllerPort, n) }
+                                    }.awaitAll()
+                                    for ((n, ms) in results) {
+                                        if (ms != null && ms in 1 until bestMs) {
+                                            bestMs = ms
+                                            bestName = n
+                                        }
+                                    }
+                                }
+                                if (bestName != null) {
+                                    runCatching { MihomoCore.selectProxy(settings.controllerPort, group.name, bestName!!) }
+                                    val snap = MihomoCore.fetchSnapshot(settings.controllerPort)
+                                    withContext(Dispatchers.Main) {
+                                        snapshot = snap
+                                        snackbarMsg = "已切至最快节点：$bestName (${bestMs}ms)"
+                                    }
+                                } else {
+                                    withContext(Dispatchers.Main) {
+                                        snackbarMsg = "候选节点均测速超时"
+                                    }
+                                }
+                            }
                         }
                     )
 
@@ -642,7 +676,8 @@ private fun ProxiesScreen(
     selectedGroup: String?,
     onSelectGroup: (String) -> Unit,
     onSelectNode: (String, String) -> Unit,
-    onTestAll: (ProxyGroup) -> Unit
+    onTestAll: (ProxyGroup) -> Unit,
+    onPickFastest: (ProxyGroup, List<String>) -> Unit
 ) {
     var search by remember { mutableStateOf("") }
     val group = snapshot.groups.firstOrNull { it.name == selectedGroup }
@@ -672,11 +707,15 @@ private fun ProxiesScreen(
             OutlinedTextField(
                 value = search,
                 onValueChange = { search = it },
-                placeholder = { Text("搜索节点名称...") },
+                placeholder = { Text("搜节点（如 美国）再点最快...") },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
             if (group != null) {
+                val filteredNow = group.all.filter { search.isBlank() || it.contains(search, ignoreCase = true) }
+                Button(onClick = { onPickFastest(group, filteredNow) }) {
+                    Text("最快")
+                }
                 FilledTonalButton(onClick = { onTestAll(group) }) {
                     Text("测速")
                 }

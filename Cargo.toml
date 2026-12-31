@@ -1,8 +1,8 @@
 [package]
 name = "flowproxy"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
-description = "A clean, Material Design 3 proxy client built with Rust and GPUI Kit, featuring visual per-app exclusion for mihomo."
+description = "A clean cross-platform proxy client for Windows and Android."
 
 [features]
 default = []

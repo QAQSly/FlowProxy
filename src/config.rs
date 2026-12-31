@@ -312,7 +312,102 @@ pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
         root.insert(Value::String("dns".into()), Value::Mapping(dns));
     }
 
-    // 3. 注入可视化应用排除与域名排除规则到 rules 最顶部
+    // 3. 注入自定义智能择优组（url-test），并自动挂载到主 Selector 组最前面
+    let all_proxy_names: Vec<String> = root
+        .get(&Value::String("proxies".into()))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut injected_group_names: Vec<String> = Vec::new();
+    if !all_proxy_names.is_empty() && !settings.smart_groups.is_empty() {
+        let mut new_groups: Vec<Value> = Vec::new();
+        for sg in settings.smart_groups.iter().filter(|g| g.enabled) {
+            let matched: Vec<Value> = all_proxy_names
+                .iter()
+                .filter(|name| sg.matches_node(name))
+                .map(|n| Value::String(n.clone()))
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+            let mut gm = Mapping::new();
+            gm.insert(Value::String("name".into()), Value::String(sg.name.clone()));
+            gm.insert(Value::String("type".into()), Value::String("url-test".into()));
+            gm.insert(
+                Value::String("url".into()),
+                Value::String("http://www.gstatic.com/generate_204".into()),
+            );
+            gm.insert(
+                Value::String("interval".into()),
+                Value::Number((sg.interval_secs.max(30) as u64).into()),
+            );
+            gm.insert(
+                Value::String("tolerance".into()),
+                Value::Number((sg.tolerance_ms as u64).into()),
+            );
+            gm.insert(Value::String("proxies".into()), Value::Sequence(matched));
+            injected_group_names.push(sg.name.clone());
+            new_groups.push(Value::Mapping(gm));
+        }
+
+        if !new_groups.is_empty() {
+            let groups_key = Value::String("proxy-groups".into());
+            let mut existing_groups = root
+                .get(&groups_key)
+                .and_then(|v| v.as_sequence())
+                .cloned()
+                .unwrap_or_default();
+
+            // 移除同名旧组避免冲突
+            existing_groups.retain(|g| {
+                g.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| !injected_group_names.iter().any(|x| x == n))
+                    .unwrap_or(true)
+            });
+
+            // 把自定义智能择优组插入到主 select 组的 proxies 列表最前面，方便一键选中
+            for g in existing_groups.iter_mut() {
+                let is_select = g
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.eq_ignore_ascii_case("select"))
+                    .unwrap_or(false);
+                if is_select {
+                    if let Some(map) = g.as_mapping_mut() {
+                        let pkey = Value::String("proxies".into());
+                        let mut plist = map
+                            .get(&pkey)
+                            .and_then(|v| v.as_sequence())
+                            .cloned()
+                            .unwrap_or_default();
+                        plist.retain(|p| {
+                            p.as_str()
+                                .map(|s| !injected_group_names.iter().any(|x| x == s))
+                                .unwrap_or(true)
+                        });
+                        let mut merged: Vec<Value> = injected_group_names
+                            .iter()
+                            .map(|n| Value::String(n.clone()))
+                            .collect();
+                        merged.extend(plist);
+                        map.insert(pkey, Value::Sequence(merged));
+                    }
+                    break;
+                }
+            }
+
+            existing_groups.extend(new_groups);
+            root.insert(groups_key, Value::Sequence(existing_groups));
+        }
+    }
+
+    // 4. 注入可视化应用排除与域名排除规则到 rules 最顶部
     let existing_rules = root
         .get(&Value::String("rules".into()))
         .and_then(|v| v.as_sequence())

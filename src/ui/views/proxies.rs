@@ -74,8 +74,56 @@ impl FlowProxyApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
+                            .child(
+                                m3_button(
+                                    "btn-toggle-smart-groups",
+                                    format!("智能择优组 ({})", self.settings.smart_groups.len()),
+                                    Some(IconName::Plus),
+                                    if self.show_smart_group_panel {
+                                        M3ButtonStyle::Filled
+                                    } else {
+                                        M3ButtonStyle::Tonal
+                                    },
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_smart_group_panel = !this.show_smart_group_panel;
+                                    cx.notify();
+                                })),
+                            )
+                            .when_some(active_group, |el, grp| {
+                                let gname = grp.name.clone();
+                                let search_kw =
+                                    self.proxy_search_input.read(cx).value().to_lowercase();
+                                let candidates: Vec<String> = grp
+                                    .all
+                                    .iter()
+                                    .filter(|n| {
+                                        search_kw.is_empty()
+                                            || n.to_lowercase().contains(&search_kw)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                el.child(
+                                    m3_button(
+                                        "btn-pick-fastest-node",
+                                        "一键选最快",
+                                        Some(IconName::Zap),
+                                        M3ButtonStyle::Filled,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_fastest_node(
+                                            gname.clone(),
+                                            candidates.clone(),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            })
                             .child(
                                 m3_button(
                                     "btn-sort-nodes",
@@ -126,6 +174,304 @@ impl FlowProxyApp {
                             ),
                     ),
             )
+            // 可展开：自定义智能择优组管理面板
+            .when(self.show_smart_group_panel, |el| {
+                el.child(
+                    m3_card(p)
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(15.))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.on_surface)
+                                                .child("自定义智能择优组（自动动态切到最快节点）"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(p.on_surface_variant)
+                                                .child("创建后自动注入内核并置顶到主代理组，选中该组即可 24h 自动保持最低延迟"),
+                                        ),
+                                )
+                                .child(
+                                    m3_button(
+                                        "btn-close-sg-panel",
+                                        "收起",
+                                        None,
+                                        M3ButtonStyle::Outlined,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_smart_group_panel = false;
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        // 一键预设模板
+                        .child(
+                            [
+                                ("⚡ 全部最快", "", "剩余,到期,官网,倍率"),
+                                ("🇺🇸 美国最快", "美国,US,United States,洛杉矶,硅谷", "剩余,到期"),
+                                ("🇭🇰 香港最快", "香港,HK,Hong Kong", "剩余,到期"),
+                                ("🇯🇵 日本最快", "日本,JP,Japan,东京,大阪", "剩余,到期"),
+                                ("🇸🇬 新加坡最快", "新加坡,SG,Singapore,狮城", "剩余,到期"),
+                            ]
+                            .into_iter()
+                            .fold(
+                                div().flex().flex_wrap().items_center().gap(px(8.)),
+                                |row, (title, inc, exc)| {
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!("sg-preset-{}", title)))
+                                            .cursor_pointer()
+                                            .px(px(12.))
+                                            .py(px(6.))
+                                            .rounded_full()
+                                            .bg(p.secondary_container)
+                                            .text_color(p.on_secondary_container)
+                                            .text_size(px(12.))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child(format!("+ {}", title))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.add_smart_group(
+                                                    title.to_string(),
+                                                    inc.to_string(),
+                                                    exc.to_string(),
+                                                    180,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                },
+                            ),
+                        )
+                        // 自定义创建表单
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .w(px(200.))
+                                                .child(Input::new(&self.sg_name_input).cleanable(true)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.sg_include_input).cleanable(true)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.sg_exclude_input).cleanable(true)),
+                                        )
+                                        .child(
+                                            [(60u32, "60s"), (180, "180s"), (300, "300s")]
+                                                .into_iter()
+                                                .fold(div().flex().gap(px(4.)), |row, (sec, lbl)| {
+                                                    let sel = self.new_sg_interval == sec;
+                                                    row.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "sg-int-{}",
+                                                                sec
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .px(px(10.))
+                                                            .py(px(6.))
+                                                            .rounded_full()
+                                                            .bg(if sel {
+                                                                p.primary
+                                                            } else {
+                                                                p.surface_container_low
+                                                            })
+                                                            .text_color(if sel {
+                                                                p.on_primary
+                                                            } else {
+                                                                p.on_surface_variant
+                                                            })
+                                                            .text_size(px(11.))
+                                                            .child(lbl)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.new_sg_interval = sec;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            m3_button(
+                                                "btn-create-sg",
+                                                "创建并生效",
+                                                Some(IconName::Check),
+                                                M3ButtonStyle::Filled,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let name =
+                                                    this.sg_name_input.read(cx).value().to_string();
+                                                let inc = this
+                                                    .sg_include_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string();
+                                                let exc = this
+                                                    .sg_exclude_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string();
+                                                let interval = this.new_sg_interval;
+                                                this.sg_name_input
+                                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                                this.sg_include_input
+                                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                                this.sg_exclude_input
+                                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                                this.add_smart_group(
+                                                    name, inc, exc, interval, cx,
+                                                );
+                                            })),
+                                        ),
+                                ),
+                        )
+                        // 已创建的智能择优组列表
+                        .when(!self.settings.smart_groups.is_empty(), |el2| {
+                            el2.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .children(self.settings.smart_groups.iter().map(|sg| {
+                                        let id_sw = sg.id.clone();
+                                        let id_del = sg.id.clone();
+                                        let inc_txt = if sg.include_keywords.is_empty() {
+                                            "全部节点".to_string()
+                                        } else {
+                                            sg.include_keywords.clone()
+                                        };
+                                        div()
+                                            .px(px(14.))
+                                            .py(px(10.))
+                                            .rounded(px(12.))
+                                            .bg(p.surface_container_low)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(p.on_surface)
+                                                            .child(sg.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(p.on_surface_variant)
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "匹配：{}  ·  间隔 {}s",
+                                                                inc_txt, sg.interval_secs
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(10.))
+                                                    .child(
+                                                        m3_switch(
+                                                            SharedString::from(format!(
+                                                                "sw-sg-{}",
+                                                                sg.id
+                                                            )),
+                                                            sg.enabled,
+                                                            p,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(item) = this
+                                                                    .settings
+                                                                    .smart_groups
+                                                                    .iter_mut()
+                                                                    .find(|x| x.id == id_sw)
+                                                                {
+                                                                    item.enabled = !item.enabled;
+                                                                }
+                                                                this.reload_or_save_runtime(
+                                                                    "已更新智能择优组",
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "del-sg-{}",
+                                                                sg.id
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .size(px(32.))
+                                                            .rounded_full()
+                                                            .bg(p.surface_container_lowest)
+                                                            .text_color(p.error)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(IconName::Trash)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.settings
+                                                                        .smart_groups
+                                                                        .retain(|x| x.id != id_del);
+                                                                    this.reload_or_save_runtime(
+                                                                        "已移除智能择优组",
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                    })),
+                            )
+                        }),
+                )
+            })
             // 节点搜索框
             .child(Input::new(&self.proxy_search_input).cleanable(true))
             // 节点网格或空状态
