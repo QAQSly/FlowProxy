@@ -786,6 +786,23 @@ impl FlowProxyApp {
                             }
                             app.snapshot = snap;
                             if app.snapshot.core_running {
+                                // 启动成功后，自动同步 GLOBAL 组指向当前主组，并刷新系统代理通知浏览器
+                                if let Some(first_grp) = app.snapshot.groups.first() {
+                                    let target = if !first_grp.now.is_empty() {
+                                        first_grp.now.clone()
+                                    } else {
+                                        first_grp.name.clone()
+                                    };
+                                    let port = app.settings.controller_port;
+                                    let _ = MihomoManager::select_proxy(port, "GLOBAL", &target);
+                                }
+                                if app.settings.system_proxy {
+                                    let _ = set_system_proxy(
+                                        true,
+                                        app.settings.mixed_port,
+                                        &app.settings.bypass_domains,
+                                    );
+                                }
                                 app.set_toast("mihomo 内核启动成功", false);
                             } else {
                                 app.set_toast(
@@ -897,10 +914,33 @@ impl FlowProxyApp {
         let running = self.snapshot.core_running;
 
         if running {
+            // 切换到全局模式时，同步把内置 GLOBAL 组指向当前选中的主组/节点，防止 GLOBAL 指向不可用默认项
+            let global_target = if mode == ProxyMode::Global {
+                self.snapshot
+                    .groups
+                    .iter()
+                    .find(|g| Some(&g.name) == self.selected_group.as_ref())
+                    .or_else(|| self.snapshot.groups.first())
+                    .map(|g| {
+                        if !g.now.is_empty() {
+                            g.now.clone()
+                        } else {
+                            g.name.clone()
+                        }
+                    })
+            } else {
+                None
+            };
             let bg = cx.background_executor().clone();
             cx.spawn(async move |this, cx| {
                 let res = bg
-                    .spawn(async move { MihomoManager::set_mode(port, mode) })
+                    .spawn(async move {
+                        MihomoManager::set_mode(port, mode)?;
+                        if let Some(target) = global_target {
+                            let _ = MihomoManager::select_proxy(port, "GLOBAL", &target);
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    })
                     .await;
                 let _ = this.update(cx, |app, cx| {
                     match res {
@@ -924,6 +964,8 @@ impl FlowProxyApp {
             let res = bg
                 .spawn(async move {
                     MihomoManager::select_proxy(port, &group, &node)?;
+                    // 同步更新 GLOBAL 组指向，确保切到全局模式也走用户刚选的节点
+                    let _ = MihomoManager::select_proxy(port, "GLOBAL", &node);
                     Ok::<RuntimeSnapshot, anyhow::Error>(MihomoManager::fetch_snapshot(port))
                 })
                 .await;
@@ -996,6 +1038,7 @@ impl FlowProxyApp {
 
                     if let Some((ref best_name, best_ms)) = best {
                         let _ = MihomoManager::select_proxy(port, &group_name, best_name);
+                        let _ = MihomoManager::select_proxy(port, "GLOBAL", best_name);
                         let snap = MihomoManager::fetch_snapshot(port);
                         Ok::<(RuntimeSnapshot, String, u32), anyhow::Error>((
                             snap,

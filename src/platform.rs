@@ -99,6 +99,36 @@ pub fn is_elevated() -> bool {
     false
 }
 
+/// 通知 Windows WinINet（Chrome / Edge / 系统应用）系统代理设置已变更，立即生效
+#[cfg(windows)]
+fn notify_wininet_proxy_changed() {
+    #[link(name = "wininet")]
+    unsafe extern "system" {
+        fn InternetSetOptionW(
+            h_internet: *mut std::ffi::c_void,
+            dw_option: u32,
+            lp_buffer: *mut std::ffi::c_void,
+            dw_buffer_length: u32,
+        ) -> i32;
+    }
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+    unsafe {
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null_mut(),
+            0,
+        );
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+}
+
 /// 开启或关闭 Windows 系统代理
 #[cfg(windows)]
 pub fn set_system_proxy(enable: bool, port: u16, bypass: &str) -> Result<()> {
@@ -119,6 +149,7 @@ pub fn set_system_proxy(enable: bool, port: u16, bypass: &str) -> Result<()> {
         key.set_value("ProxyEnable", &0u32)?;
     }
 
+    notify_wininet_proxy_changed();
     Ok(())
 }
 

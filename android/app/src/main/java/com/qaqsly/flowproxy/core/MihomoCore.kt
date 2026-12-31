@@ -158,6 +158,15 @@ object MihomoCore {
             .put(body)
             .build()
         localClient.newCall(req).execute().use {}
+        if (!group.equals("GLOBAL", ignoreCase = true)) {
+            runCatching {
+                val gReq = Request.Builder()
+                    .url("http://127.0.0.1:$controllerPort/proxies/GLOBAL")
+                    .put(body)
+                    .build()
+                localClient.newCall(gReq).execute().use {}
+            }
+        }
     }
 
     fun testNodeDelay(controllerPort: Int, node: String): Int? {

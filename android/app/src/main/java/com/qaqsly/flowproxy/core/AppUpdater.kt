@@ -18,7 +18,7 @@ data class AndroidUpdateInfo(
 )
 
 object AppUpdater {
-    const val CURRENT_VERSION = "0.6.0"
+    const val CURRENT_VERSION = "0.6.1"
     private const val RELEASES_API = "https://api.github.com/repos/QAQSly/FlowProxy/releases/latest"
 
     private fun parseSemver(v: String): Triple<Int, Int, Int> {
