@@ -1,41 +1,51 @@
 # FlowProxy
 
-简洁美观的跨平台代理客户端（支持 Windows 与 Android）。
+FlowProxy 是基于 Mihomo 的 Windows 和 Android 代理客户端。你可以按应用或域名指定出口，在真实连接中核对分流结果，再把常用规则保存成场景。
 
-## 功能特性
+[下载最新版](https://github.com/QAQSly/FlowProxy/releases/latest)　·　[使用与故障排查](docs/guide.md)　·　[构建和验证](docs/development.md)
 
-- **仪表盘**：实时流量与速率、出口 IP 与地区检测、常用网站服务状态一键探测
-- **节点与智能择优**：支持分组切换、节点搜索、按延迟排序、一键选最快节点，以及自定义智能择优组（按地区自动保持最低延迟）
-- **请求概览**：宏观总览（代理/直连分布、按应用聚合流量）与单条抓包明细，支持一键排除应用或域名
-- **应用与域名排除**：桌面端支持按进程 / `.exe` / 目录与域名排除；Android 端支持带图标的手机应用列表系统级排除
-- **跨端同步与备份**：支持同 Wi-Fi 局域网扫码一键同步订阅与排除规则，支持 JSON 配置文件导入与导出
-- **AI / MCP 集成**：Windows 端内置标准 MCP 服务（`--mcp`），支持在 AI 客户端中直接控制代理、切换最快节点、管理排除规则与检测网络
-- **常规与外观**：浅色 / 深色模式与动态配色、开机自启、每条订阅独立自动更新间隔、自定义端口、用户代理、TLS 证书校验、版本检测与自动更新
+## 第一次连接
 
-## 下载与使用
+你需要一条可以返回 Clash / Mihomo YAML 配置的订阅链接。FlowProxy 不提供节点。请只导入你信任的配置。
 
-前往 [Releases](https://github.com/QAQSly/FlowProxy/releases) 下载对应平台安装包：
+### Windows x64
 
-- **Windows**：下载 `FlowProxy-windows-x64.exe` 直接双击运行（开启 TUN 模式请以管理员身份运行）。
-- **Android**：下载 `FlowProxy-android-arm64.apk` 直接安装运行。
+1. 下载 `FlowProxy-windows-x64.exe`，放在固定目录后运行。官方单文件版内含 Mihomo 和 GeoIP 数据库。
+2. 在「订阅」填入链接，点「下载并启用订阅」。
+3. 在「仪表盘」选择规则模式，点「启动服务」。在「节点」选中一个策略组，手动指定节点或点「综合择优」。
+4. 打开「系统代理」，让遵循 Windows 系统代理设置的应用使用 FlowProxy。需要接管更多应用时，以管理员身份运行后开启 TUN。
+5. 在浏览器访问一个页面，打开「请求」，搜索域名并展开连接，核对命中规则和实际出口。
 
-### Windows 离线加载 GeoIP
+### Android 10 及以上，ARM64
 
-Windows 单文件发布版内置 [MetaCubeX GeoIP 数据库](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest)。启动内核时，若 `%APPDATA%\FlowProxy\Country.mmdb` 缺失或为空，客户端会解压内置副本。已有的非空文件会保留。其他规则数据（如 GeoSite）仍可能需要下载。
+1. 下载并安装 `FlowProxy-android-arm64.apk`。在「订阅」粘贴链接并点「下载并启用」，或在「设置」扫码导入电脑上的订阅。
+2. 在「仪表盘」点「启动」，按系统提示允许建立 VPN 连接。
+3. 在「节点」选择出口。访问一个网站后，回到「仪表盘 → 分流追踪」，点「查看当前连接」。按需显示最多 20 条活跃连接。
 
-从源码构建同款发布版时，将 `mihomo.exe` 和下载的 `geoip.metadb` 分别放到 `core/mihomo.exe` 和 `core/Country.mmdb`，再运行 `cargo build --release --locked --features embed-core,embed-geoip`。
+**默认混合代理端口为 `7890`，控制端口为 `9097`。** 本机应用需要手动填写代理时，请使用 `127.0.0.1:7890` 或你保存的混合端口。控制端口只用于客户端管理内核。
 
-### AI / MCP 接入示例（Windows）
+## v1.0 功能对照
 
-在支持 MCP 的 AI 客户端配置中加入（也可直接在软件「设置 → AI / MCP 集成」一键复制）：
+| 用途 | Windows | Android |
+| --- | --- | --- |
+| 接入网络 | 系统代理、TUN、手动指定混合端口 | 系统 VPN |
+| 分流 | 应用进程、文件、目录、域名、分流场景 | 应用包排除、域名分流、手机场景 |
+| 选节点 | 搜索、测速、历史评分、自动择优组 | 搜索、测速、择优 |
+| 查问题 | 诊断、请求明细、日志、出口 IP | 仪表盘网络诊断、分流追踪、诊断日志 |
+| 订阅 | 自动更新、恢复上版、生成多订阅合并快照 | 自动更新、恢复上版 |
+| 迁移 | JSON 导入导出、生成局域网同步码、WebDAV 加密备份 | JSON 导入导出、扫码或粘贴同步链接 |
+| 流量 | 实时速率、按日统计、应用排行、月预算 | 当前内核会话累计流量、近 30 天按日统计 |
+| 自动化 | 内置 MCP 服务 | 暂无 |
 
-```json
-{
-  "mcpServers": {
-    "flowproxy": {
-      "command": "你的路径/FlowProxy-windows-x64.exe",
-      "args": ["--mcp"]
-    }
-  }
-}
-```
+## 从旧版升级
+
+先导出一份配置备份。Windows 退出托盘中的旧程序，再用新 EXE 替换原文件。Android 用同一来源、相同签名的 APK 覆盖安装。已保存的端口会保留，旧版使用过 `7897` 的用户请先核对本机设置。
+
+从旧 JSON 迁移时，旧文件中的域名列表按后缀直连导入。旧格式没有记录的目标、匹配类型和停用状态无法自动还原。若原设备仍保留完整配置，请先升级原设备，再重新导出 v2 备份。
+
+- [分流场景、节点评分和流量统计](docs/guide.md#日常使用)
+- [手机扫码同步和加密备份](docs/guide.md#同步与备份)
+- [订阅回滚、启动故障和端口不匹配](docs/guide.md#故障排查)
+- [连接 AI 客户端](docs/guide.md#在-windows-使用-mcp)
+
+提交 [Issue](https://github.com/QAQSly/FlowProxy/issues) 时，请提供系统版本、FlowProxy 版本、操作步骤与脱敏后的报错。请勿上传订阅链接、同步二维码、密钥或完整配置文件。
