@@ -554,8 +554,12 @@ mod tests {
             kind: AppRuleKind::ProcessName,
             enabled: true,
             note: String::new(),
+            target: String::new(),
         };
-        assert_eq!(r1.to_mihomo_rule("DIRECT"), "PROCESS-NAME,WeChat.exe,DIRECT");
+        assert_eq!(
+            r1.to_mihomo_rule(r1.resolved_target("DIRECT")),
+            "PROCESS-NAME,WeChat.exe,DIRECT"
+        );
 
         let r2 = AppExclusionRule {
             id: "2".into(),
@@ -564,10 +568,11 @@ mod tests {
             kind: AppRuleKind::Directory,
             enabled: true,
             note: String::new(),
+            target: " REJECT ".into(),
         };
         assert_eq!(
-            r2.to_mihomo_rule("DIRECT"),
-            r"PROCESS-PATH-REGEX,^C:\\Program Files \(x86\)\\Steam[\\/].*,DIRECT"
+            r2.to_mihomo_rule(r2.resolved_target("DIRECT")),
+            r"PROCESS-PATH-REGEX,^C:\\Program Files \(x86\)\\Steam[\\/].*,REJECT"
         );
     }
 }
