@@ -32,7 +32,8 @@ data class InstalledAppInfo(
 data class ProxyNode(
     val name: String,
     val type: String,
-    val delayMs: Int? = null
+    val delayMs: Int? = null,
+    val delayHistory: List<Int> = emptyList()
 )
 
 data class ProxyGroup(
@@ -46,7 +47,8 @@ data class SiteStatus(
     val name: String,
     val url: String,
     val ok: Boolean? = null,
-    val latencyMs: Int? = null
+    val latencyMs: Int? = null,
+    val detail: String? = null
 ) {
     companion object {
         fun defaults(): List<SiteStatus> = listOf(

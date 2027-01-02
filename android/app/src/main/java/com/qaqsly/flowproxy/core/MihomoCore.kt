@@ -39,6 +39,7 @@ object MihomoCore {
     fun coreBinary(context: Context): File =
         File(context.applicationInfo.nativeLibraryDir, "libmihomo.so")
 
+    @Synchronized
     fun ensureBundledGeoData(context: Context, store: ConfigStore) {
         val mmdb = File(store.coreWorkDir, "country.mmdb")
         if (mmdb.exists() && mmdb.length() > 100_000) return
@@ -122,14 +123,18 @@ object MihomoCore {
                 }
             }
         }
-        // 兜底清理任何残留的 libmihomo.so 进程，确保混合代理和控制端口彻底释放
-        try {
-            Runtime.getRuntime().exec(arrayOf("sh", "-c", "pkill -9 -f libmihomo.so || true")).waitFor(400, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {
-        }
     }
 
     fun isProcessAlive(): Boolean = process?.isAlive == true
+
+    internal fun traces(port: Int): List<RouteTrace> {
+        val req = Request.Builder().url("http://127.0.0.1:$port/connections").build()
+        localClient.newCall(req).execute().use { response ->
+            check(response.isSuccessful)
+            val obj = JSONObject(response.body?.string() ?: "{}")
+            return obj.optJSONArray("connections")?.let(::readTraces).orEmpty()
+        }
+    }
 
     fun reloadConfig(store: ConfigStore, settings: AppSettings) {
         val cfg = store.generateRuntimeConfig(settings)
@@ -138,7 +143,7 @@ object MihomoCore {
             .url("http://127.0.0.1:${settings.controllerPort}/configs?force=true")
             .put(body)
             .build()
-        localClient.newCall(req).execute().use {}
+        localClient.newCall(req).execute().use { check(it.isSuccessful) { "控制接口请求失败 (HTTP ${it.code})" } }
     }
 
     fun setMode(controllerPort: Int, mode: ProxyMode) {
@@ -147,7 +152,7 @@ object MihomoCore {
             .url("http://127.0.0.1:$controllerPort/configs")
             .patch(body)
             .build()
-        localClient.newCall(req).execute().use {}
+        localClient.newCall(req).execute().use { check(it.isSuccessful) { "控制接口请求失败 (HTTP ${it.code})" } }
     }
 
     fun selectProxy(controllerPort: Int, group: String, node: String) {
@@ -157,7 +162,7 @@ object MihomoCore {
             .url("http://127.0.0.1:$controllerPort/proxies/$enc")
             .put(body)
             .build()
-        localClient.newCall(req).execute().use {}
+        localClient.newCall(req).execute().use { check(it.isSuccessful) { "控制接口请求失败 (HTTP ${it.code})" } }
         if (!group.equals("GLOBAL", ignoreCase = true)) {
             runCatching {
                 val gReq = Request.Builder()
@@ -213,7 +218,12 @@ object MihomoCore {
                     val delay = if (hist != null && hist.length() > 0) {
                         hist.getJSONObject(hist.length() - 1).optInt("delay", 0).takeIf { it > 0 }
                     } else null
-                    nodes[name] = ProxyNode(name, type, delay)
+                    val history = hist?.let { arr ->
+                        (maxOf(0, arr.length() - 9) until arr.length()).map {
+                            arr.optJSONObject(it)?.optInt("delay", 0) ?: 0
+                        }
+                    }.orEmpty()
+                    nodes[name] = ProxyNode(name, type, delay, history)
 
                     val allArr = item.optJSONArray("all")
                     if (allArr != null && name != "GLOBAL") {
@@ -259,16 +269,24 @@ object MihomoCore {
             .readTimeout(5, TimeUnit.SECONDS)
         if (useProxy) {
             builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+        } else {
+            builder.proxy(Proxy.NO_PROXY)
         }
-        val start = System.currentTimeMillis()
+        val start = System.nanoTime()
         return try {
             val req = Request.Builder().url(site.url).get().build()
             builder.build().newCall(req).execute().use { resp ->
-                val ms = (System.currentTimeMillis() - start).toInt()
-                site.copy(ok = resp.code < 500, latencyMs = ms)
+                val ms = ((System.nanoTime() - start) / 1_000_000).toInt()
+                site.copy(ok = resp.isSuccessful, latencyMs = ms, detail = httpResult(resp.code))
             }
-        } catch (_: Exception) {
-            site.copy(ok = false, latencyMs = null)
+        } catch (e: Exception) {
+            val reason = when (e) {
+                is java.net.UnknownHostException -> "DNS 失败"
+                is java.net.SocketTimeoutException -> "超时"
+                is javax.net.ssl.SSLException -> "TLS 失败"
+                else -> "不可达"
+            }
+            site.copy(ok = false, latencyMs = null, detail = reason)
         }
     }
 }

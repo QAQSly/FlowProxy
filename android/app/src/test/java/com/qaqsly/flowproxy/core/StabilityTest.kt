@@ -3,11 +3,27 @@ package com.qaqsly.flowproxy.core
 import com.qaqsly.flowproxy.model.AppSettings
 import com.qaqsly.flowproxy.model.DomainRule
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
 
 class StabilityTest {
+    @Test fun routeTraceAndDiagnosticLabels() {
+        val sample = JSONArray("""[{"metadata":{"host":"example.test"},"rule":"Domain","rulePayload":"example.test","chains":["node","group"]}]""")
+        val trace = readTraces(sample).single()
+        assertEquals("group → node", trace.outbound)
+        assertEquals("Domain · example.test", trace.rule)
+        assertNull(httpResult(204))
+        assertEquals("受限", httpResult(403))
+        assertEquals("限流", httpResult(429))
+    }
+
+    @Test fun stableRoutesOutrankFlakyRoutes() {
+        assertTrue(rankDelay(listOf(70, 68), 72) < rankDelay(listOf(20, 0), 18))
+        assertTrue(rankDelay(listOf(10), 0).isInfinite())
+    }
+
     private val subscription = """
         mixed-port: 1234
         proxy-groups: [{name: Fast, type: select, proxies: [DIRECT]}]
