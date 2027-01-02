@@ -6,7 +6,11 @@ use std::time::Duration;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/QAQSly/FlowProxy/releases/latest";
 
-fn build_client(proxy_port: u16, use_proxy: bool, timeout_secs: u64) -> Result<reqwest::blocking::Client> {
+fn build_client(
+    proxy_port: u16,
+    use_proxy: bool,
+    timeout_secs: u64,
+) -> Result<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
         .user_agent(format!("FlowProxy/{}", CURRENT_VERSION))
         .timeout(Duration::from_secs(timeout_secs));
@@ -68,80 +72,87 @@ pub fn check_for_updates(proxy_port: u16, use_proxy: bool) -> Result<Option<Upda
         .collect::<Vec<_>>()
         .join("\n");
 
-    let download_url = json
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter().find(|a| {
-                a.get("name")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|n| n.ends_with(".exe"))
-            })
-        })
-        .and_then(|a| a.get("browser_download_url"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let asset = json["assets"].as_array().and_then(|items| {
+        items
+            .iter()
+            .find(|a| a["name"] == "FlowProxy-windows-x64.exe")
+    });
+    let download_url = asset
+        .and_then(|a| a["browser_download_url"].as_str())
+        .filter(|url| url.starts_with("https://github.com/QAQSly/FlowProxy/releases/download/"))
+        .map(str::to_owned);
+    let digest = asset.and_then(|a| a["digest"].as_str()).map(str::to_owned);
 
     Ok(Some(UpdateInfo {
         latest_version: tag,
         download_url,
+        digest,
         html_url,
         release_notes,
     }))
 }
 
-/// 下载新版 EXE 并启动后台替换脚本，调用方随后应安全停止内核并退出当前进程
+fn verify_release(data: &[u8], expected: &str) -> Result<()> {
+    use ring::digest::{SHA256, digest};
+    let hash = digest(&SHA256, data);
+    let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    anyhow::ensure!(
+        data.starts_with(b"MZ") && expected.eq_ignore_ascii_case(&format!("sha256:{hex}")),
+        "安装包 SHA-256 校验失败，已取消更新"
+    );
+    Ok(())
+}
+
+/// 保留旧 EXE；校验通过后才让主进程退出。同目录原子换名，安装或启动失败时恢复。
 pub fn download_and_schedule_replace(
     download_url: &str,
+    expected: &str,
     proxy_port: u16,
     use_proxy: bool,
 ) -> Result<()> {
+    use std::io::Write;
     let client = build_client(proxy_port, use_proxy, 180)?;
     let bytes = client
         .get(download_url)
-        .send()
-        .with_context(|| "下载更新包失败")?
+        .send()?
+        .error_for_status()?
         .bytes()?;
+    verify_release(&bytes, expected)?;
 
-    let current_exe = std::env::current_exe()?;
-    let new_exe = current_exe.with_extension("update.exe");
-    std::fs::write(&new_exe, &bytes).with_context(|| "写入临时更新文件失败")?;
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let script_path = std::env::temp_dir().join("flowproxy_self_update.cmd");
-        let pid = std::process::id();
-        let script = format!(
-            "@echo off\r\n\
-             :wait\r\n\
-             tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
-             if not errorlevel 1 (\r\n\
-               timeout /t 1 /nobreak >NUL\r\n\
-               goto wait\r\n\
-             )\r\n\
-             move /y \"{new_exe}\" \"{cur_exe}\" >NUL\r\n\
-             start \"\" \"{cur_exe}\"\r\n\
-             del \"%~f0\"\r\n",
-            pid = pid,
-            new_exe = new_exe.display(),
-            cur_exe = current_exe.display(),
-        );
-        std::fs::write(&script_path, script)?;
-        std::process::Command::new("cmd")
-            .args(["/C", &script_path.to_string_lossy()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
+    let exe = std::env::current_exe()?;
+    let mut staged = tempfile::Builder::new()
+        .suffix(".exe")
+        .tempfile_in(exe.parent().context("安装目录不可用")?)?;
+    staged.write_all(&bytes)?;
+    staged.as_file().sync_all()?;
+    let previous = exe.with_extension("previous.exe");
+    std::fs::rename(&exe, &previous).context("无法备份当前程序，请关闭其他实例后重试")?;
+    let result = (|| -> Result<()> {
+        staged.persist_noclobber(&exe).context("无法安装新版")?;
+        std::process::Command::new(&exe)
+            .spawn()
+            .context("新版无法启动")?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        std::fs::rename(&previous, &exe).context("自动恢复失败，请手动启动同目录 .previous.exe")?;
+        return Err(err);
     }
-
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_modified_or_unverified_executable() {
+        let data = b"MZexample";
+        let good = "sha256:21f932e17c7404319b93d460a4d92c792d30472b409565af82792e041101b630";
+        assert!(verify_release(data, good).is_ok());
+        assert!(verify_release(b"MZother", good).is_err());
+        assert!(verify_release(data, "").is_err());
+    }
 
     #[test]
     fn test_semver_compare() {

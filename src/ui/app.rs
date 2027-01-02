@@ -34,12 +34,17 @@ pub enum NavPage {
     Connections,
     AppRules,
     Profiles,
+    Data,
     Logs,
     Settings,
 }
 
 pub struct FlowProxyApp {
     pub(crate) page: NavPage,
+    pub(crate) data: crate::ui::views::data::DataState,
+    pub(crate) scene_name_input: Entity<InputState>,
+    pub(crate) show_scenes: bool,
+    pub(crate) node_history: crate::routing::NodeHistory,
     pub(crate) settings: AppSettings,
     pub(crate) mihomo: MihomoManager,
     pub(crate) snapshot: RuntimeSnapshot,
@@ -148,6 +153,10 @@ impl FlowProxyApp {
 
         let mut app = Self {
             page: NavPage::Dashboard,
+            data: crate::ui::views::data::DataState::new(window, cx),
+            scene_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("场景名称（如办公）")),
+            show_scenes: false,
+            node_history: crate::routing::NodeHistory::load(),
             settings,
             mihomo,
             snapshot: RuntimeSnapshot::default(),
@@ -272,6 +281,7 @@ impl FlowProxyApp {
                                     &app.settings.bypass_domains,
                                 );
                             }
+                            app.data.history.save();
                             app.mihomo.stop();
                             std::process::exit(0);
                         }
@@ -305,32 +315,15 @@ impl FlowProxyApp {
             // 每 10 分钟检查一次各订阅是否到达各自配置的自动更新间隔
             loop {
                 bg.timer(std::time::Duration::from_secs(600)).await;
-                let due_tasks: Vec<(crate::model::ProfileItem, String, bool)> = this
-                    .update(cx, |app, _| {
-                        let now_ts = chrono::Local::now().timestamp();
-                        app.settings
-                            .profiles
-                            .iter()
-                            .filter(|p| {
-                                p.auto_update_hours > 0
-                                    && now_ts - p.updated_timestamp
-                                        >= (p.auto_update_hours as i64) * 3600
-                            })
-                            .map(|p| {
-                                (
-                                    p.clone(),
-                                    app.settings.user_agent.clone(),
-                                    app.settings.verify_tls,
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                for (prof, ua, verify_tls) in due_tasks {
-                    let res = bg
-                        .spawn(async move { refresh_subscription(&prof, &ua, verify_tls) })
-                        .await;
+                let Ok(settings) = this.update(cx, |app, _| app.settings.clone()) else { break };
+                let now = chrono::Local::now().timestamp();
+                for prof in settings.profiles.iter().filter(|p| !p.url.is_empty()
+                    && p.auto_update_hours > 0
+                    && now - p.updated_timestamp >= i64::from(p.auto_update_hours) * 3600)
+                {
+                    let prof = prof.clone();
+                    let context = settings.clone();
+                    let res = bg.spawn(async move { refresh_subscription(&prof, &context) }).await;
                     if let Ok(updated) = res {
                         let _ = this.update(cx, |app, cx| {
                             let is_active =
@@ -392,8 +385,6 @@ impl FlowProxyApp {
     }
 
     pub(crate) fn import_backup(&mut self, cx: &mut Context<Self>) {
-        let ua = self.settings.user_agent.clone();
-        let verify_tls = self.settings.verify_tls;
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let picked = bg.spawn(async move { import_backup_dialog() }).await;
@@ -409,48 +400,50 @@ impl FlowProxyApp {
                 }
             };
 
-            let (new_subs, added_domains) = this
-                .update(cx, |app, cx| {
-                    let res = merge_payload_into_settings(&mut app.settings, &payload);
-                    app.busy_text = Some("正在同步导入订阅...".to_string());
-                    cx.notify();
-                    res
-                })
-                .unwrap_or_default();
+            let _ = this.update(cx, |app, cx| app.import_payload(payload, cx));
+        }).detach();
+    }
 
-            let downloaded = bg
-                .spawn(async move {
-                    let mut items = Vec::new();
-                    for entry in new_subs {
-                        if let Ok(mut item) =
-                            download_subscription(&entry.name, &entry.url, &ua, verify_tls)
-                        {
-                            item.auto_update_hours = entry.auto_update_hours;
-                            items.push(item);
-                        }
+    pub(crate) fn import_payload(&mut self, payload: crate::sync::SyncPayload, cx: &mut Context<Self>) {
+        if !matches!(payload.version, 1 | 2) {
+            self.set_toast("不支持该备份版本，未更改设置", true);
+            cx.notify();
+            return;
+        }
+        let original = self.settings.clone();
+        let mut candidate = original.clone();
+        let (new_subs, added_domains) = merge_payload_into_settings(&mut candidate, &payload);
+        let count = new_subs.len();
+        let bg = cx.background_executor().clone();
+        self.busy_text = Some("正在验证导入的订阅与规则…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = bg.spawn(async move {
+                for entry in new_subs {
+                    let mut item = download_subscription(&entry.name, &entry.url, &candidate)?;
+                    item.auto_update_hours = entry.auto_update_hours;
+                    if candidate.active_profile_id.is_none() {
+                        candidate.active_profile_id = Some(item.id.clone());
                     }
-                    items
-                })
-                .await;
-
+                    candidate.profiles.push(item);
+                }
+                crate::config::validate_settings(&candidate)?;
+                Ok::<_, anyhow::Error>(candidate)
+            }).await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_text = None;
-                let sub_cnt = downloaded.len();
-                for item in downloaded {
-                    if app.settings.active_profile_id.is_none() {
-                        app.settings.active_profile_id = Some(item.id.clone());
+                match result {
+                    Ok(next) if serde_json::to_value(&app.settings).ok() == serde_json::to_value(&original).ok() => {
+                        app.settings = next;
+                        app.reload_or_save_runtime("已导入订阅和分流规则", cx);
+                        app.set_toast(format!("新增 {count} 个订阅、{added_domains} 条域名规则"), false);
                     }
-                    app.settings.profiles.push(item);
+                    Ok(_) => app.set_toast("导入期间设置已更改，请重新导入", true),
+                    Err(err) => app.set_toast(format!("导入失败，原设置保留：{err}"), true),
                 }
-                app.reload_or_save_runtime("配置备份导入完成", cx);
-                app.set_toast(
-                    format!("导入完成：新增 {} 个订阅、{} 条域名排除", sub_cnt, added_domains),
-                    false,
-                );
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
     }
 
     pub(crate) fn check_updates_manual(&mut self, cx: &mut Context<Self>) {
@@ -487,13 +480,20 @@ impl FlowProxyApp {
     pub(crate) fn trigger_self_update(&mut self, download_url: String, cx: &mut Context<Self>) {
         let port = self.settings.mixed_port;
         let running = self.snapshot.core_running;
-        self.busy_text = Some("正在下载新版本并准备原地更新重启...".to_string());
+        let Some(expected) = self.available_update.as_ref()
+            .filter(|u| u.download_url.as_deref() == Some(download_url.as_str()))
+            .and_then(|u| u.digest.clone()) else {
+            self.set_toast("缺少可信校验值，请重新检查更新或到发布页下载", true);
+            cx.notify();
+            return;
+        };
+        self.busy_text = Some("正在下载并校验安装包…".into());
         cx.notify();
 
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let res = bg
-                .spawn(async move { download_and_schedule_replace(&download_url, port, running) })
+                .spawn(async move { download_and_schedule_replace(&download_url, &expected, port, running) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_text = None;
@@ -506,6 +506,7 @@ impl FlowProxyApp {
                                 &app.settings.bypass_domains,
                             );
                         }
+                        app.data.history.save();
                         app.mihomo.stop();
                         std::process::exit(0);
                     }
@@ -527,7 +528,7 @@ impl FlowProxyApp {
                 let poll_info = this
                     .update(cx, |app, _| {
                         let need_conns = app.snapshot.core_running
-                            && (app.page == NavPage::Dashboard
+                            && (!app.data.history.paused || app.page == NavPage::Dashboard
                                 || (app.page == NavPage::Connections && app.auto_refresh_conns));
                         let need_logs = app.page == NavPage::Logs;
                         (
@@ -538,7 +539,7 @@ impl FlowProxyApp {
                     .ok();
 
                 let Some((port_opt, need_logs)) = poll_info else {
-                    continue;
+                    break;
                 };
 
                 if let Some(port) = port_opt {
@@ -562,8 +563,16 @@ impl FlowProxyApp {
                                 app.speed_history.remove(0);
                             }
                             app.speed_history.push(app.down_speed_bps + app.up_speed_bps);
-                            app.connections = conns;
-                            cx.notify();
+                            if let Some(message) = app.data.history.record(&conns) {
+                                app.set_toast(message, true);
+                                cx.notify();
+                            }
+                            if app.page != NavPage::Connections || app.auto_refresh_conns {
+                                app.connections = conns;
+                                if matches!(app.page, NavPage::Connections | NavPage::Dashboard | NavPage::Data) {
+                                    cx.notify();
+                                }
+                            }
                         });
                     }
                 }
@@ -962,25 +971,46 @@ impl FlowProxyApp {
     }
 
     pub(crate) fn select_node(&mut self, group: String, node: String, cx: &mut Context<Self>) {
+        if self.busy_text.is_some() {
+            self.set_toast("请等待当前操作完成", true);
+            cx.notify();
+            return;
+        }
         let port = self.settings.controller_port;
+        let profile = self.settings.active_profile_id.clone();
         let bg = cx.background_executor().clone();
+        self.busy_text = Some("正在切换节点…".into());
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = bg
+            let (snap, result) = bg
                 .spawn(async move {
-                    MihomoManager::select_proxy(port, &group, &node)?;
-                    // 同步更新 GLOBAL 组指向，确保切到全局模式也走用户刚选的节点
-                    let _ = MihomoManager::select_proxy(port, "GLOBAL", &node);
-                    Ok::<RuntimeSnapshot, anyhow::Error>(MihomoManager::fetch_snapshot(port))
+                    let selected = MihomoManager::select_proxy(port, &group, &node);
+                    let snap = MihomoManager::fetch_snapshot(port);
+                    let result = selected.and_then(|_| {
+                        anyhow::ensure!(
+                            snap.groups.iter().any(|g| g.name == group && g.now == node),
+                            "内核尚未确认节点切换，请刷新后重试"
+                        );
+                        let global = MihomoManager::select_proxy(port, "GLOBAL", &node);
+                        Ok((node, global.is_ok()))
+                    });
+                    (snap, result)
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                match res {
-                    Ok(snap) => {
-                        app.snapshot = snap;
-                        app.set_toast("已切换节点", false);
+                app.busy_text = None;
+                if app.settings.controller_port != port || app.settings.active_profile_id != profile {
+                    app.set_toast("配置已变化，请刷新当前节点", true);
+                } else {
+                    app.snapshot = snap;
+                    match result {
+                        Ok((name, true)) => app.set_toast(format!("已切换至 {name}"), false),
+                        Ok((name, false)) => app.set_toast(
+                            format!("当前组已切换至 {name}，GLOBAL 组同步失败"), true,
+                        ),
+                        Err(e) => app.set_toast(e.to_string(), true),
                     }
-                    Err(e) => app.set_toast(format!("{}", e), true),
                 }
                 cx.notify();
             });
@@ -994,9 +1024,7 @@ impl FlowProxyApp {
         candidates: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let port = self.settings.controller_port;
-        // 过滤掉 DIRECT / REJECT 与组名本身
-        let targets: Vec<String> = candidates
+        let targets = candidates
             .into_iter()
             .filter(|n| {
                 !n.eq_ignore_ascii_case("DIRECT")
@@ -1004,73 +1032,7 @@ impl FlowProxyApp {
                     && !self.snapshot.groups.iter().any(|g| &g.name == n)
             })
             .collect();
-
-        if targets.is_empty() {
-            self.set_toast("当前筛选下没有可测速的节点", true);
-            cx.notify();
-            return;
-        }
-
-        self.busy_text = Some(format!("正在从 {} 个节点中寻找最快线路...", targets.len()));
-        cx.notify();
-
-        let bg = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let res = bg
-                .spawn(async move {
-                    let mut best: Option<(String, u32)> = None;
-                    for chunk in targets.chunks(8) {
-                        let mut handles = Vec::new();
-                        for name in chunk {
-                            let n = name.clone();
-                            handles.push(std::thread::spawn(move || {
-                                let d = MihomoManager::test_node_delay(port, &n).ok();
-                                (n, d)
-                            }));
-                        }
-                        for h in handles {
-                            if let Ok((name, Some(ms))) = h.join() {
-                                if ms > 0 {
-                                    match &best {
-                                        Some((_, cur_ms)) if ms >= *cur_ms => {}
-                                        _ => best = Some((name, ms)),
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some((ref best_name, best_ms)) = best {
-                        let _ = MihomoManager::select_proxy(port, &group_name, best_name);
-                        let _ = MihomoManager::select_proxy(port, "GLOBAL", best_name);
-                        let snap = MihomoManager::fetch_snapshot(port);
-                        Ok::<(RuntimeSnapshot, String, u32), anyhow::Error>((
-                            snap,
-                            best_name.clone(),
-                            best_ms,
-                        ))
-                    } else {
-                        Err(anyhow::anyhow!("所有候选节点均测速超时"))
-                    }
-                })
-                .await;
-
-            let _ = this.update(cx, |app, cx| {
-                app.busy_text = None;
-                match res {
-                    Ok((snap, best_name, best_ms)) => {
-                        app.snapshot = snap;
-                        app.set_toast(
-                            format!("已自动切至最快节点：{} ({} ms)", best_name, best_ms),
-                            false,
-                        );
-                    }
-                    Err(e) => app.set_toast(format!("{}", e), true),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.measure_nodes(group_name, targets, true, cx);
     }
 
     pub(crate) fn add_smart_group(
@@ -1113,52 +1075,11 @@ impl FlowProxyApp {
     }
 
     pub(crate) fn test_group_delays(&mut self, group_name: String, cx: &mut Context<Self>) {
-        let port = self.settings.controller_port;
-        let node_names: Vec<String> = self
-            .snapshot
-            .groups
-            .iter()
+        let nodes = self.snapshot.groups.iter()
             .find(|g| g.name == group_name)
             .map(|g| g.all.clone())
             .unwrap_or_default();
-
-        if node_names.is_empty() {
-            return;
-        }
-
-        self.busy_text = Some(format!("正在测速 ({} 个节点)...", node_names.len()));
-        cx.notify();
-
-        let bg = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let snap = bg
-                .spawn(async move {
-                    // 并发测速（最多 8 个线程）
-                    let chunks = node_names.chunks(8);
-                    for chunk in chunks {
-                        let mut handles = Vec::new();
-                        for name in chunk {
-                            let n = name.clone();
-                            handles.push(std::thread::spawn(move || {
-                                let _ = MihomoManager::test_node_delay(port, &n);
-                            }));
-                        }
-                        for h in handles {
-                            let _ = h.join();
-                        }
-                    }
-                    MihomoManager::fetch_snapshot(port)
-                })
-                .await;
-
-            let _ = this.update(cx, |app, cx| {
-                app.busy_text = None;
-                app.snapshot = snap;
-                app.set_toast("延迟测速完成", false);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.measure_nodes(group_name, nodes, false, cx);
     }
 
     pub(crate) fn import_subscription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1177,12 +1098,11 @@ impl FlowProxyApp {
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
 
-        let ua = self.settings.user_agent.clone();
-        let verify_tls = self.settings.verify_tls;
+        let settings = self.settings.clone();
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let res = bg
-                .spawn(async move { download_subscription(&name, &url, &ua, verify_tls) })
+                .spawn(async move { download_subscription(&name, &url, &settings) })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
@@ -1622,6 +1542,13 @@ impl FlowProxyApp {
                         })),
                     )
                     .child(
+                        nav_rail_item("nav-data", "数据", IconName::Activity, self.page == NavPage::Data, None, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page = NavPage::Data;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         nav_rail_item(
                             "nav-logs",
                             "日志",
@@ -1736,6 +1663,7 @@ impl Render for FlowProxyApp {
             NavPage::Connections => "请求概览",
             NavPage::AppRules => "排除规则",
             NavPage::Profiles => "订阅管理",
+            NavPage::Data => "流量与备份",
             NavPage::Logs => "内核日志",
             NavPage::Settings => "设置",
         };
@@ -1851,6 +1779,7 @@ impl Render for FlowProxyApp {
                                 NavPage::Profiles => {
                                     self.render_profiles(&p, cx).into_any_element()
                                 }
+                                NavPage::Data => self.render_data(&p, cx).into_any_element(),
                                 NavPage::Logs => self.render_logs(&p, cx).into_any_element(),
                                 NavPage::Settings => {
                                     self.render_settings(&p, cx).into_any_element()

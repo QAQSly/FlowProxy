@@ -278,6 +278,13 @@ impl MihomoManager {
         Ok(())
     }
 
+    pub fn prepare_geoip(_dir: &std::path::Path) -> Result<()> {
+        #[cfg(all(windows, feature = "embed-geoip"))]
+        ensure_geoip(_dir, include_bytes!(concat!(env!("OUT_DIR"), "/Country.mmdb.gz")))
+            .context("无法解压内置 GeoIP 数据库 Country.mmdb")?;
+        Ok(())
+    }
+
     /// 启动 mihomo 内核
     pub fn start(&self, settings: &AppSettings) -> Result<()> {
         self.stop();
@@ -295,12 +302,7 @@ impl MihomoManager {
         let config_path = generate_runtime_config(settings)?;
         let work_dir = app_data_dir();
 
-        #[cfg(all(windows, feature = "embed-geoip"))]
-        ensure_geoip(
-            &work_dir,
-            include_bytes!(concat!(env!("OUT_DIR"), "/Country.mmdb.gz")),
-        )
-        .context("无法解压内置 GeoIP 数据库 Country.mmdb")?;
+        Self::prepare_geoip(&work_dir)?;
 
         let log_file = OpenOptions::new()
             .create(true)

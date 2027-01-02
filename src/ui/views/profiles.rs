@@ -208,7 +208,7 @@ impl FlowProxyApp {
                                             .text_size(px(11.))
                                             .text_color(p.on_surface_variant)
                                             .truncate()
-                                            .child(format!("更新于 {} · {}", prof.updated_at, prof.url)),
+                                            .child(format!("更新于 {} · {}", prof.updated_at, if prof.url.is_empty() { "本地快照" } else { "远程订阅" })),
                                     )
                                     .when_some(
                                         prof.total_bytes.filter(|&t| t > 0),
@@ -270,7 +270,7 @@ impl FlowProxyApp {
                                             )
                                         },
                                     )
-                                    .child({
+                                    .when(!prof.url.is_empty(), |el| el.child({
                                         let pid_auto = prof.id.clone();
                                         let cur_hours = prof.auto_update_hours;
                                         div()
@@ -348,7 +348,7 @@ impl FlowProxyApp {
                                                     )
                                                 }),
                                             )
-                                    }),
+                                    })),
                             )
                             .child(
                                 div()
@@ -370,49 +370,43 @@ impl FlowProxyApp {
                                             })),
                                         )
                                     })
-                                    .child(
-                                        m3_button(
-                                            SharedString::from(format!("upd-prof-{}", prof.id)),
-                                            "更新",
-                                            Some(IconName::RefreshCw),
-                                            M3ButtonStyle::Tonal,
-                                            p,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let pr = prof_refresh.clone();
-                                            let ua = this.settings.user_agent.clone();
-                                            let verify_tls = this.settings.verify_tls;
-                                            let bg = cx.background_executor().clone();
-                                            this.busy_text = Some(format!("正在更新 {}...", pr.name));
-                                            cx.notify();
-                                            cx.spawn(async move |this, cx| {
-                                                let res = bg
-                                                    .spawn(async move {
-                                                        refresh_subscription(&pr, &ua, verify_tls)
-                                                    })
-                                                    .await;
-                                                let _ = this.update(cx, |app, cx| {
-                                                    app.busy_text = None;
-                                                    match res {
-                                                        Ok(updated) => {
-                                                            if let Some(slot) = app
-                                                                .settings
-                                                                .profiles
-                                                                .iter_mut()
-                                                                .find(|x| x.id == updated.id)
-                                                            {
-                                                                *slot = updated;
+                                    .when(!prof.url.is_empty(), |el| {
+                                        let previous = std::path::Path::new(&prof.file_path).with_extension("previous.yaml");
+                                        [false, true].into_iter().filter(|restore| !restore || previous.exists()).fold(el, |el, restore| {
+                                            let item = prof_refresh.clone();
+                                            el.child(m3_button(
+                                                SharedString::from(format!("profile-{restore}-{}", item.id)),
+                                                if restore { "恢复上版" } else { "更新" },
+                                                Some(IconName::RefreshCw), M3ButtonStyle::Tonal, p,
+                                            ).on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.busy_text.is_some() { return; }
+                                                let item = item.clone();
+                                                let settings = this.settings.clone();
+                                                let bg = cx.background_executor().clone();
+                                                this.busy_text = Some("正在验证订阅…".into());
+                                                cx.notify();
+                                                cx.spawn(async move |this, cx| {
+                                                    let result = bg.spawn(async move {
+                                                        if restore { crate::config::restore_profile(&item, &settings) }
+                                                        else { refresh_subscription(&item, &settings) }
+                                                    }).await;
+                                                    let _ = this.update(cx, |app, cx| {
+                                                        app.busy_text = None;
+                                                        match result {
+                                                            Ok(updated) => {
+                                                                if let Some(slot) = app.settings.profiles.iter_mut().find(|x| x.id == updated.id) {
+                                                                    *slot = updated;
+                                                                    app.reload_or_save_runtime(if restore { "已恢复上一版，自动更新已暂停" } else { "订阅更新成功" }, cx);
+                                                                }
                                                             }
-                                                            app.reload_or_save_runtime("订阅更新成功", cx);
+                                                            Err(e) => app.set_toast(format!("原订阅保留：{e}"), true),
                                                         }
-                                                        Err(e) => app.set_toast(format!("{}", e), true),
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
-                                        })),
-                                    )
+                                                        cx.notify();
+                                                    });
+                                                }).detach();
+                                            })))
+                                        })
+                                    })
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("del-prof-{}", prof.id)))

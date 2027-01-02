@@ -316,6 +316,8 @@ pub struct AppSettings {
     pub domain_exclusions: Vec<DomainExclusionRule>,
     #[serde(default)]
     pub smart_groups: Vec<SmartAutoGroup>,
+    #[serde(default)]
+    pub scenes: Vec<crate::routing::Scene>,
 }
 
 impl Default for AppSettings {
@@ -380,6 +382,7 @@ impl Default for AppSettings {
                 },
             ],
             smart_groups: Vec::new(),
+            scenes: Vec::new(),
         }
     }
 }
@@ -514,6 +517,7 @@ pub struct ExitIpInfo {
 pub struct UpdateInfo {
     pub latest_version: String,
     pub download_url: Option<String>,
+    pub digest: Option<String>,
     pub html_url: String,
     pub release_notes: String,
 }
