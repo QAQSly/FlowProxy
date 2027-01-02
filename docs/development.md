@@ -85,7 +85,7 @@ GitHub Actions 从仓库密钥 `ANDROID_KEYSTORE_BASE64` 还原临时 keystore�
 
 PR 和 `main` 的 CI 作业分别检查 Windows 与 Android。发布前核对 `Cargo.toml`、`Cargo.lock` 中的应用版本与 Android `versionName` 一致，并递增 `versionCode`。确认要发布的提交后，推送对应的 `v` 前缀版本标签，例如 `v1.0.0`。
 
-两个发布工作流独立完成。先完成的平台可能先出现在发布页。最终核对两个作业状态、标签所指提交和 [Releases](https://github.com/QAQSly/FlowProxy/releases) 的四个文件。
+标签触发两个平台并行构建。发布作业等待两端成功，检查 SHA-256 并为两个安装包生成 GitHub 构建来源证明，随后一起发布。核对作业状态、标签所指提交和 [Releases](https://github.com/QAQSly/FlowProxy/releases) 的四个文件。
 
 - `FlowProxy-windows-x64.exe` 和 `FlowProxy-windows-x64.exe.sha256`
 - `FlowProxy-android-arm64.apk` 和 `FlowProxy-android-arm64.apk.sha256`
@@ -100,3 +100,10 @@ foreach ($name in 'FlowProxy-windows-x64.exe', 'FlowProxy-android-arm64.apk') {
     Write-Output "$name 校验通过"
 }
 ```
+
+安装并登录 GitHub CLI 后，也可以验证 GitHub Actions 出具的[构建来源证明](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)。Windows 自动更新会核对 GitHub 发布资产提供的 SHA-256，保留上一版 EXE。构建来源证明可单独验证，与 Windows Authenticode 签名是不同机制。
+
+~~~powershell
+gh attestation verify FlowProxy-windows-x64.exe -R QAQSly/FlowProxy
+gh attestation verify FlowProxy-android-arm64.apk -R QAQSly/FlowProxy
+~~~

@@ -125,11 +125,13 @@ pub fn download_and_schedule_replace(
         .tempfile_in(exe.parent().context("安装目录不可用")?)?;
     staged.write_all(&bytes)?;
     staged.as_file().sync_all()?;
+    let staged = staged.into_temp_path();
     let previous = exe.with_extension("previous.exe");
     std::fs::rename(&exe, &previous).context("无法备份当前程序，请关闭其他实例后重试")?;
     let result = (|| -> Result<()> {
         staged.persist_noclobber(&exe).context("无法安装新版")?;
         std::process::Command::new(&exe)
+            .arg("--updated")
             .spawn()
             .context("新版无法启动")?;
         Ok(())

@@ -237,6 +237,10 @@ pub struct LanSyncSession {
 }
 
 impl LanSyncSession {
+    pub fn finished(&self) -> bool {
+        self.stop_flag.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
@@ -267,6 +271,7 @@ pub fn start_lan_sync_server(settings: &AppSettings) -> Result<LanSyncSession> {
         while !stop_clone.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                     let mut buf = [0u8; 1024];
                     if let Ok(n) = stream.read(&mut buf) {
@@ -283,7 +288,9 @@ pub fn start_lan_sync_server(settings: &AppSettings) -> Result<LanSyncSession> {
                                 payload_json.len(),
                                 payload_json
                             );
-                            let _ = stream.write_all(resp.as_bytes());
+                            if stream.write_all(resp.as_bytes()).is_ok() {
+                                break;
+                            }
                         } else {
                             let _ = stream.write_all(
                                 b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden",
@@ -297,6 +304,7 @@ pub fn start_lan_sync_server(settings: &AppSettings) -> Result<LanSyncSession> {
                 Err(_) => break,
             }
         }
+        stop_clone.store(true, Ordering::Relaxed);
     });
 
     Ok(LanSyncSession {

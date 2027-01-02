@@ -575,6 +575,19 @@ mod profile_tests {
     }
 
     #[test]
+    fn overlay_keeps_custom_route_ahead_of_subscription() -> Result<()> {
+        let mut settings = AppSettings::default();
+        settings.app_exclusions.clear();
+        let domain = &mut settings.domain_exclusions[0];
+        domain.pattern = "example.org".into();
+        domain.target = "REJECT".into();
+        let rendered: Value = serde_yaml::from_str(&render_runtime(&settings, default_minimal_yaml())?)?;
+        assert_eq!(rendered["rules"][0].as_str(), Some("DOMAIN-SUFFIX,example.org,REJECT"));
+        assert_eq!(rendered["rules"][1].as_str(), Some("MATCH,DIRECT"));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_empty_subscription_and_html() {
         for input in ["<html>login</html>", "proxies: []", "error: expired"] {
             assert!(validate_profile(input, &AppSettings::default()).is_err());

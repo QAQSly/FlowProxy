@@ -81,3 +81,14 @@ jobs:
       - name: Run Android tests and build debug APK
         working-directory: android
         run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+
+      - name: Summarize Android unit tests
+        working-directory: android
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          cases = [case for path in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')
+                   for case in ET.parse(path).iter('testcase') if case.find('skipped') is None]
+          assert cases, 'No Android unit tests executed'
+          print(f'Android tests passed: {len(cases)}')
+          PY

@@ -403,7 +403,7 @@ impl FlowProxyApp {
                                             div()
                                                 .text_size(px(11.))
                                                 .text_color(p.on_surface_variant)
-                                                .child("仅限同一局域网 Wi-Fi，带一次性安全口令，5 分钟后自动关闭"),
+                                                .child("仅在可信 Wi-Fi 内使用，HTTP 明文传输。成功拉取一次或 5 分钟后关闭。"),
                                         )
                                         .child(
                                             div()

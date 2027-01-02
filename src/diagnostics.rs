@@ -219,6 +219,7 @@ pub fn inspect(settings: &AppSettings) -> (Vec<Finding>, Vec<Change>) {
         }
         .into(),
     );
+    let check = config::validate_settings(settings);
     let db = config::app_data_dir().join("Country.mmdb");
     if let Ok(meta) = db.metadata() {
         add(
@@ -236,7 +237,6 @@ pub fn inspect(settings: &AppSettings) -> (Vec<Finding>, Vec<Change>) {
             "尚未找到 Country.mmdb，发布版启动时会尝试补齐".into(),
         );
     }
-    let check = config::validate_settings(settings);
     add(
         "当前配置",
         check.is_ok(),

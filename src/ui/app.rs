@@ -529,7 +529,12 @@ impl FlowProxyApp {
             loop {
                 bg.timer(std::time::Duration::from_millis(1200)).await;
                 let poll_info = this
-                    .update(cx, |app, _| {
+                    .update(cx, |app, cx| {
+                        if app.lan_sync.as_ref().is_some_and(|session| session.finished()) {
+                            app.lan_sync = None;
+                            app.set_toast("扫码同步已结束，重新同步请生成新二维码", false);
+                            cx.notify();
+                        }
                         let need_conns = app.snapshot.core_running
                             && (!app.data.history.paused || app.page == NavPage::Dashboard
                                 || (app.page == NavPage::Connections && app.auto_refresh_conns));
