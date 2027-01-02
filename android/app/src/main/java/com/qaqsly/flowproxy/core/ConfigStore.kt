@@ -9,6 +9,8 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
@@ -54,10 +56,6 @@ class ConfigStore(private val context: Context) {
             val pkgArr = j.optJSONArray("excludedPackages") ?: JSONArray()
             for (i in 0 until pkgArr.length()) pkgs.add(pkgArr.getString(i))
 
-            val doms = mutableListOf<String>()
-            val domArr = j.optJSONArray("excludedDomains") ?: JSONArray()
-            for (i in 0 until domArr.length()) doms.add(domArr.getString(i))
-
             val modeStr = j.optString("proxyMode", "rule")
             val mode = ProxyMode.entries.firstOrNull { it.mihomoValue == modeStr } ?: ProxyMode.RULE
 
@@ -72,7 +70,8 @@ class ConfigStore(private val context: Context) {
                 verifyTls = j.optBoolean("verifyTls", true),
                 activeProfileId = j.optString("activeProfileId", "").ifEmpty { null },
                 excludedPackages = pkgs,
-                excludedDomains = if (doms.isEmpty()) listOf("local") else doms,
+                domainRules = DomainCodec.read(j, "excludedDomains"),
+                whitelist = j.optBoolean("whitelist"),
                 profiles = profiles
             )
         } catch (_: Exception) {
@@ -91,7 +90,8 @@ class ConfigStore(private val context: Context) {
             put("verifyTls", s.verifyTls)
             put("activeProfileId", s.activeProfileId ?: "")
             put("excludedPackages", JSONArray(s.excludedPackages.toList()))
-            put("excludedDomains", JSONArray(s.excludedDomains))
+            put("domain_rules", DomainCodec.write(s.domainRules))
+            put("whitelist", s.whitelist)
             val pArr = JSONArray()
             for (p in s.profiles) {
                 pArr.put(JSONObject().apply {
@@ -109,7 +109,7 @@ class ConfigStore(private val context: Context) {
             }
             put("profiles", pArr)
         }
-        settingsFile.writeText(j.toString(2))
+        atomicWrite(settingsFile, j.toString(2))
     }
 
     private fun buildSubClient(verifyTls: Boolean): OkHttpClient {
@@ -166,7 +166,7 @@ class ConfigStore(private val context: Context) {
             val (used, total, expire) = parseUserInfo(resp.header("subscription-userinfo"))
             val id = UUID.randomUUID().toString()
             val outFile = File(profilesDir, "$id.yaml")
-            outFile.writeText(body)
+            replaceProfile(outFile, body, settings)
             val nowMs = System.currentTimeMillis()
             val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(nowMs))
             return ProfileItem(
@@ -191,7 +191,7 @@ class ConfigStore(private val context: Context) {
             if (!resp.isSuccessful) throw IllegalStateException("更新失败: HTTP ${resp.code}")
             val body = resp.body?.string() ?: throw IllegalStateException("订阅内容为空")
             val (used, total, expire) = parseUserInfo(resp.header("subscription-userinfo"))
-            File(profile.filePath).writeText(body)
+            replaceProfile(File(profile.filePath), body, settings)
             val nowMs = System.currentTimeMillis()
             val now = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(nowMs))
             return profile.copy(
@@ -204,13 +204,59 @@ class ConfigStore(private val context: Context) {
         }
     }
 
+
+    private fun validate(raw: String, settings: AppSettings) {
+        val rendered = RuntimeConfig.render(raw, settings)
+        MihomoCore.ensureBundledGeoData(context, this)
+        val temp = File.createTempFile("validate-", ".yaml", coreWorkDir)
+        try {
+            temp.writeText(rendered.yaml)
+            val process = ProcessBuilder(
+                MihomoCore.coreBinary(context).absolutePath, "-t",
+                "-d", coreWorkDir.absolutePath, "-f", temp.absolutePath
+            ).redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+            try {
+                check(process.waitFor(20, TimeUnit.SECONDS)) { "订阅校验超时，原配置已保留" }
+                check(process.exitValue() == 0) { "内核未通过订阅校验，原配置已保留" }
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
+            }
+        } finally {
+            temp.delete()
+        }
+    }
+
+    @Synchronized
+    private fun replaceProfile(file: File, raw: String, settings: AppSettings) {
+        validate(raw, settings)
+        if (file.isFile) {
+            val previous = file.readText()
+            if (raw == previous) return
+            atomicWrite(File(file.path + ".previous"), previous)
+        }
+        atomicWrite(file, raw)
+    }
+
+    @Synchronized
+    fun restorePrevious(profile: ProfileItem, settings: AppSettings): ProfileItem {
+        val file = File(profile.filePath)
+        val previous = File(file.path + ".previous")
+        check(previous.isFile) { "没有可恢复的历史订阅" }
+        replaceProfile(file, previous.readText(), settings)
+        return profile.copy(
+            updatedAt = "已恢复上一版",
+            updatedTimestamp = System.currentTimeMillis() / 1000L,
+            autoUpdateHours = 0
+        )
+    }
+
     /**
      * 生成可供 mihomo 加载的 runtime_config.yaml：
      * 清理冲突端口与 secret，注入 mixed-port、external-controller、mode 和域名排除规则。
      */
-    fun generateRuntimeConfig(settings: AppSettings): File {
+    internal fun preview(settings: AppSettings): RenderedConfig {
         val active = settings.profiles.firstOrNull { it.id == settings.activeProfileId }
-        val raw = (if (active != null && File(active.filePath).exists()) {
+        val raw = if (active != null) {
             File(active.filePath).readText()
         } else {
             """
@@ -223,40 +269,23 @@ class ConfigStore(private val context: Context) {
             rules:
               - MATCH,DIRECT
             """.trimIndent()
-        }).removePrefix("\uFEFF")
-
-        // 过滤掉顶层可能与 header 重复或冲突的旧字段，随后由我们在顶部统一覆盖
-        val dropPrefixes = listOf(
-            "port:", "socks-port:", "redir-port:", "tproxy-port:",
-            "mixed-port:", "allow-lan:", "bind-address:", "mode:",
-            "log-level:", "external-controller:", "secret:", "ipv6:"
-        )
-        val cleanedLines = raw.lines().filterNot { line ->
-            val trimmed = line.trimStart()
-            line == trimmed && dropPrefixes.any { trimmed.startsWith(it, ignoreCase = true) }
-        }.toMutableList()
-
-        // 将域名排除规则插入到 `rules:` 下方顶部
-        val domainRuleLines = settings.excludedDomains
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .map { "  - DOMAIN-SUFFIX,$it,DIRECT" }
-
-        val rulesIdx = cleanedLines.indexOfFirst { it.trim() == "rules:" }
-        if (rulesIdx >= 0 && domainRuleLines.isNotEmpty()) {
-            cleanedLines.addAll(rulesIdx + 1, domainRuleLines)
         }
+        return RuntimeConfig.render(raw, settings)
+    }
 
-        val header = buildString {
-            appendLine("mixed-port: ${settings.mixedPort}")
-            appendLine("allow-lan: false")
-            appendLine("mode: ${settings.proxyMode.mihomoValue}")
-            appendLine("log-level: info")
-            appendLine("external-controller: 127.0.0.1:${settings.controllerPort}")
-            appendLine("secret: \"\"")
-        }
-
-        runtimeConfigFile.writeText(header + cleanedLines.joinToString("\n"))
+    fun generateRuntimeConfig(settings: AppSettings): File {
+        atomicWrite(runtimeConfigFile, preview(settings).yaml)
         return runtimeConfigFile
+    }
+}
+
+internal fun atomicWrite(target: File, content: String) {
+    val tmp = File.createTempFile("flowproxy-", ".tmp", target.parentFile)
+    try {
+        tmp.writeText(content)
+        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        tmp.delete()
     }
 }

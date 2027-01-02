@@ -1,6 +1,7 @@
 package com.qaqsly.flowproxy.model
 
 import android.graphics.drawable.Drawable
+import java.util.UUID
 
 enum class ProxyMode(val mihomoValue: String, val label: String) {
     RULE("rule", "规则模式"),
@@ -70,6 +71,27 @@ data class RuntimeSnapshot(
     val downloadTotal: Long = 0
 )
 
+data class DomainRule(
+    val pattern: String,
+    val id: String = UUID.randomUUID().toString(),
+    val kind: String = "domain_suffix",
+    val target: String = "DIRECT",
+    val enabled: Boolean = true,
+    val note: String = ""
+) {
+    init {
+        require(kind in setOf("domain_suffix", "domain", "domain_keyword")) { "暂不支持此域名规则类型" }
+        require(pattern.isNotBlank() && (pattern + target).none { it == ',' || it.isISOControl() }) {
+            "域名或目标中含有无效字符"
+        }
+    }
+    val label: String get() = when (kind) {
+        "domain" -> "DOMAIN"
+        "domain_keyword" -> "DOMAIN-KEYWORD"
+        else -> "DOMAIN-SUFFIX"
+    }
+}
+
 data class AppSettings(
     val darkMode: Boolean = false,
     val dynamicColor: Boolean = true,
@@ -80,7 +102,8 @@ data class AppSettings(
     val verifyTls: Boolean = true,
     val activeProfileId: String? = null,
     val excludedPackages: Set<String> = emptySet(),
-    val excludedDomains: List<String> = listOf("local"),
+    val domainRules: List<DomainRule> = listOf(DomainRule("local")),
+    val whitelist: Boolean = false,
     val profiles: List<ProfileItem> = emptyList()
 )
 

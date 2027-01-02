@@ -88,7 +88,7 @@ fun FlowProxyApp(
                 withContext(Dispatchers.Main) {
                     settings = res.updatedSettings
                     store.saveSettings(res.updatedSettings)
-                    snackbarMsg = "同步完成：新增 ${res.addedProfiles} 个订阅、${res.addedDomains} 条域名排除"
+                    snackbarMsg = res.message
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -107,7 +107,7 @@ fun FlowProxyApp(
                 withContext(Dispatchers.Main) {
                     settings = res.updatedSettings
                     store.saveSettings(res.updatedSettings)
-                    snackbarMsg = "扫码同步成功：新增 ${res.addedProfiles} 个订阅、${res.addedDomains} 条域名排除"
+                    snackbarMsg = res.message
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -166,6 +166,7 @@ fun FlowProxyApp(
                     val snap = MihomoCore.fetchSnapshot(next.controllerPort)
                     withContext(Dispatchers.Main) { snapshot = snap }
                 } catch (_: Exception) {
+                    withContext(Dispatchers.Main) { snackbarMsg = "配置未生效，请检查订阅与分流规则" }
                 }
             }
         }
@@ -395,9 +396,11 @@ fun FlowProxyApp(
                         },
                         onAddDomain = { dom ->
                             val clean = dom.trim().lowercase()
-                            if (clean.isNotEmpty() && clean !in settings.excludedDomains) {
+                            if (clean.isEmpty() || clean.any { it == ',' || it.isWhitespace() || it.isISOControl() }) {
+                                snackbarMsg = "请输入有效域名"
+                            } else if (settings.domainRules.none { it.kind == "domain_suffix" && it.pattern == clean }) {
                                 updateSettings(
-                                    settings.copy(excludedDomains = listOf(clean) + settings.excludedDomains),
+                                    settings.copy(domainRules = listOf(DomainRule(clean)) + settings.domainRules),
                                     reloadCore = true
                                 )
                                 snackbarMsg = "已添加域名排除：$clean"
@@ -405,7 +408,7 @@ fun FlowProxyApp(
                         },
                         onRemoveDomain = { dom ->
                             updateSettings(
-                                settings.copy(excludedDomains = settings.excludedDomains.filterNot { it == dom }),
+                                settings.copy(domainRules = settings.domainRules - dom),
                                 reloadCore = true
                             )
                         }
@@ -449,6 +452,18 @@ fun FlowProxyApp(
                                     withContext(Dispatchers.Main) {
                                         snackbarMsg = "更新失败：${e.message}"
                                     }
+                                }
+                            }
+                        },
+                        onRestore = { profile ->
+                            scope.launch {
+                                try {
+                                    val restored = withContext(Dispatchers.IO) { store.restorePrevious(profile, settings) }
+                                    val profiles = settings.profiles.map { if (it.id == restored.id) restored else it }
+                                    updateSettings(settings.copy(profiles = profiles), reloadCore = settings.activeProfileId == restored.id)
+                                    snackbarMsg = "已恢复上一版订阅并暂停自动更新"
+                                } catch (e: Exception) {
+                                    snackbarMsg = "恢复失败：${e.message}"
                                 }
                             }
                         },
@@ -507,12 +522,12 @@ fun FlowProxyApp(
                                 }
                             }
                         },
-                        onDownloadUpdate = { url ->
+                        onDownloadUpdate = { info ->
                             updating = true
                             snackbarMsg = "正在下载新版 APK..."
                             scope.launch(Dispatchers.IO) {
                                 try {
-                                    AppUpdater.downloadAndInstallApk(context, url, settings.mixedPort, snapshot.running)
+                                    AppUpdater.downloadAndInstallApk(context, info, settings.mixedPort, snapshot.running)
                                 } catch (e: Exception) {
                                     withContext(Dispatchers.Main) {
                                         snackbarMsg = "下载更新失败：${e.message}"
@@ -762,7 +777,7 @@ private fun RulesScreen(
     appsLoaded: Boolean,
     onToggleApp: (String) -> Unit,
     onAddDomain: (String) -> Unit,
-    onRemoveDomain: (String) -> Unit
+    onRemoveDomain: (DomainRule) -> Unit
 ) {
     var tab by remember { mutableIntStateOf(0) } // 0=应用排除, 1=域名排除
     var search by remember { mutableStateOf("") }
@@ -779,7 +794,7 @@ private fun RulesScreen(
             FilterChip(
                 selected = tab == 1,
                 onClick = { tab = 1 },
-                label = { Text("域名排除 (${settings.excludedDomains.size})") }
+                label = { Text("域名分流 (${settings.domainRules.size})") }
             )
         }
 
@@ -869,16 +884,19 @@ private fun RulesScreen(
             }
 
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(settings.excludedDomains) { dom ->
+                items(settings.domainRules) { dom ->
                     Card(shape = RoundedCornerShape(14.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
-                                Text(dom, fontWeight = FontWeight.Medium)
-                                Text("DOMAIN-SUFFIX,$dom,DIRECT", style = MaterialTheme.typography.labelSmall)
+                            Column(modifier = Modifier.weight(1f)) {
+                                val target = dom.target.ifBlank { if (settings.whitelist) "默认代理组" else "DIRECT" }
+                                Text(dom.pattern, fontWeight = FontWeight.Medium)
+                                Text(listOfNotNull(dom.label, target, if (!dom.enabled) "停用" else null)
+                                    .joinToString(" · "), style = MaterialTheme.typography.labelSmall)
+                                if (dom.note.isNotBlank()) Text(dom.note, style = MaterialTheme.typography.bodySmall)
                             }
                             IconButton(onClick = { onRemoveDomain(dom) }) {
                                 Icon(Icons.Rounded.Delete, contentDescription = "删除")
@@ -898,6 +916,7 @@ private fun ProfilesScreen(
     onSelect: (String) -> Unit,
     onRefresh: (ProfileItem) -> Unit,
     onDelete: (String) -> Unit,
+    onRestore: (ProfileItem) -> Unit,
     onSetAutoUpdate: (String, Int) -> Unit
 ) {
     var name by remember { mutableStateOf("") }
@@ -964,6 +983,11 @@ private fun ProfilesScreen(
                             if (!active) {
                                 TextButton(onClick = { onSelect(prof.id) }) { Text("启用") }
                             }
+                            if (java.io.File(prof.filePath + ".previous").isFile) {
+                                IconButton(onClick = { onRestore(prof) }) {
+                                    Icon(Icons.Rounded.Restore, contentDescription = "恢复上一版并暂停自动更新")
+                                }
+                            }
                             IconButton(onClick = { onRefresh(prof) }) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = "更新")
                             }
@@ -1021,7 +1045,7 @@ private fun SettingsScreen(
     onImportBackup: () -> Unit,
     onCopyLog: () -> Unit,
     onCheckUpdate: () -> Unit,
-    onDownloadUpdate: (String) -> Unit
+    onDownloadUpdate: (AndroidUpdateInfo) -> Unit
 ) {
     var ua by remember(settings.userAgent) { mutableStateOf(settings.userAgent) }
     var lanUrl by remember { mutableStateOf("") }
@@ -1104,7 +1128,7 @@ private fun SettingsScreen(
                                 }
                                 if (!updateInfo.apkDownloadUrl.isNullOrBlank()) {
                                     Button(
-                                        onClick = { onDownloadUpdate(updateInfo.apkDownloadUrl) },
+                                        onClick = { onDownloadUpdate(updateInfo) },
                                         enabled = !updating
                                     ) {
                                         Text(if (updating) "下载中..." else "立即下载并安装更新")
