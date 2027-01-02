@@ -7,7 +7,7 @@ pub(crate) use webdav::WebDav;
 
 use crate::config::app_data_dir;
 use crate::model::ConnectionsSnapshot;
-use chrono::{Duration, Local, NaiveDate};
+use chrono::{Datelike, Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -26,6 +26,10 @@ pub(crate) struct History {
     pub days: BTreeMap<String, Day>,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default)]
+    pub budget_gib: u32,
+    #[serde(default)]
+    last_warning: Option<(i32, u32, u8)>,
     #[serde(skip)]
     last_totals: Option<(u64, u64)>,
     #[serde(skip)]
@@ -57,7 +61,7 @@ impl History {
     }
 
     fn prune(&mut self, today: NaiveDate) {
-        let earliest = today - Duration::days(29);
+        let earliest = today - Duration::days(30);
         self.days.retain(|key, _| {
             key.parse::<NaiveDate>()
                 .is_ok_and(|d| d >= earliest && d <= today)
@@ -72,6 +76,10 @@ impl History {
     }
 
     pub fn save(&mut self) {
+        if self.save_error && self.paused && self.last_save.is_none() {
+            // Don't replace an unreadable file on normal application exit.
+            return;
+        }
         self.save_error = self.write(&app_data_dir()).is_err();
         self.last_save = Some(Instant::now());
     }
@@ -83,14 +91,53 @@ impl History {
         self.save();
     }
 
-    pub fn record(&mut self, conns: &ConnectionsSnapshot) {
+    pub fn record(&mut self, conns: &ConnectionsSnapshot) -> Option<&'static str> {
         if self.paused {
-            return;
+            return None;
         }
-        self.sample(conns, Local::now().date_naive());
-        if self.last_save.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+        let today = Local::now().date_naive();
+        self.sample(conns, today);
+        let warning = self.check_budget(today);
+        if warning.is_some() || self.last_save.is_none_or(|t| t.elapsed().as_secs() >= 60) {
             self.save();
         }
+        warning
+    }
+
+    pub fn set_budget(&mut self, gib: u32) {
+        self.budget_gib = gib;
+        self.last_warning = None;
+        self.save();
+    }
+
+    pub fn monthly_bytes(&self, today: NaiveDate) -> u64 {
+        let start = today.with_day(1).unwrap().to_string();
+        self.days
+            .range(start..=today.to_string())
+            .fold(0u64, |sum, (_, day)| {
+                sum.saturating_add(day.upload).saturating_add(day.download)
+            })
+    }
+
+    fn check_budget(&mut self, today: NaiveDate) -> Option<&'static str> {
+        if self.budget_gib == 0 {
+            return None;
+        }
+        let limit = u64::from(self.budget_gib) << 30;
+        let used = self.monthly_bytes(today);
+        let (threshold, msg) = if used >= limit {
+            (100, "本月本机累计流量已达到预算，请查看数据页")
+        } else if used >= limit / 5 * 4 {
+            (80, "本月本机累计流量已达预算的 80%")
+        } else {
+            return None;
+        };
+        let warning = (today.year(), today.month(), threshold);
+        if self.last_warning == Some(warning) {
+            return None;
+        }
+        self.last_warning = Some(warning);
+        Some(msg)
     }
 
     fn sample(&mut self, conns: &ConnectionsSnapshot, date: NaiveDate) {
@@ -190,7 +237,24 @@ mod tests {
         assert_eq!(h.summary(day + Duration::days(1), 7).download, 75);
         let data = serde_json::to_string(&h).unwrap();
         assert!(!data.contains("private") && !data.contains("Users") && !data.contains("first"));
-        h.sample(&snapshot(11, "second"), day + Duration::days(30));
+        h.sample(&snapshot(11, "second"), day + Duration::days(31));
         assert!(!h.days.contains_key(&day.to_string()));
+    }
+
+    #[test]
+    fn warns_once_per_threshold_and_resets_each_month() {
+        let mut history = History {
+            budget_gib: 10,
+            ..Default::default()
+        };
+        let end = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        history.days.entry("2026-12-01".into()).or_default().upload = 8 << 30;
+        history.prune(end);
+        assert!(history.check_budget(end).unwrap().contains("80%"));
+        assert!(history.check_budget(end).is_none());
+        history.days.entry(end.to_string()).or_default().download = 2 << 30;
+        assert!(history.check_budget(end).is_some());
+        assert!(history.check_budget(end).is_none());
+        assert!(history.check_budget(end + Duration::days(1)).is_none());
     }
 }
