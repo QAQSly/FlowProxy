@@ -19,6 +19,78 @@ use gpui_kit::{Context, SharedString, div, px};
 use std::collections::HashSet;
 
 impl FlowProxyApp {
+    pub(crate) fn measure_nodes(
+        &mut self,
+        group: String,
+        targets: Vec<String>,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy_text.is_some() || targets.is_empty() {
+            self.set_toast(if targets.is_empty() { "没有可测速的节点" } else { "请等待当前操作完成" }, true);
+            cx.notify();
+            return;
+        }
+        let port = self.settings.controller_port;
+        let profile = self.settings.active_profile_id.clone();
+        let current = self.snapshot.groups.iter().find(|g| g.name == group)
+            .map(|g| g.now.clone()).unwrap_or_default();
+        let mut history = self.node_history.clone();
+        self.busy_text = Some(format!("正在测速 · {} 个节点", targets.len()));
+        cx.notify();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let key = profile.clone().unwrap_or_default();
+            let incumbent = current.clone();
+            let (history, saved, snapshot, result) = bg.spawn(async move {
+                let mut samples = Vec::with_capacity(targets.len());
+                for chunk in targets.chunks(8) {
+                    std::thread::scope(|scope| {
+                        let jobs: Vec<_> = chunk.iter().map(|name| {
+                            scope.spawn(move || {
+                                let ms = MihomoManager::test_node_delay(port, name)
+                                    .ok().filter(|d| *d > 0);
+                                (name.clone(), ms)
+                            })
+                        }).collect();
+                        samples.extend(jobs.into_iter().filter_map(|job| job.join().ok()));
+                    });
+                }
+                let snapshot = MihomoManager::fetch_snapshot(port);
+                let now = chrono::Utc::now().timestamp();
+                history.record(&key, &samples, now);
+                let saved = history.save().is_ok();
+                let result = history.choose(&key, &samples, &incumbent, now);
+                (history, saved, snapshot, result)
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_text = None;
+                app.node_history = history;
+                let active = snapshot.groups.iter().find(|g| g.name == group);
+                let unchanged = active.is_some_and(|g| g.now == current);
+                if app.settings.controller_port != port || app.settings.active_profile_id != profile
+                    || !app.snapshot.core_running || !snapshot.core_running || active.is_none() {
+                    app.set_toast("测速期间连接或订阅发生变化，已取消切换", true);
+                } else {
+                    app.snapshot = snapshot;
+                    match result {
+                        None => app.set_toast("本轮测速未发现可用节点", true),
+                        Some(_) if !select => app.set_toast(
+                            if saved { "测速完成，已更新评分" } else { "测速完成，历史保存失败" },
+                            !saved,
+                        ),
+                        Some(_) if !unchanged => app.set_toast("当前选择已变化，保留新选择", false),
+                        Some((name, score)) if name == current => {
+                            app.set_toast(format!("保留当前节点 {name} · {score:.1} 分"), false);
+                        }
+                        Some((name, _)) => app.select_node(group, name, cx),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(crate) fn render_proxies(&self, p: &M3Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_group_name = self.selected_group.clone().unwrap_or_default();
         let active_group = self
@@ -110,7 +182,7 @@ impl FlowProxyApp {
                                 el.child(
                                     m3_button(
                                         "btn-pick-fastest-node",
-                                        "一键选最快",
+                                        "综合择优",
                                         Some(IconName::Zap),
                                         M3ButtonStyle::Filled,
                                         p,
@@ -474,6 +546,10 @@ impl FlowProxyApp {
             })
             // 节点搜索框
             .child(Input::new(&self.proxy_search_input).cleanable(true))
+            .when(active_group.is_some(), |el| {
+                el.child(div().text_size(px(12.)).text_color(p.on_surface_variant)
+                    .child("综合择优按当前筛选测速，结合近 7 天最近 12 次的成功率、平均延迟与抖动。领先不超过 3 分时保留当前节点。"))
+            })
             // 节点网格或空状态
             .child(if !self.snapshot.core_running {
                 m3_tonal_card(p)
@@ -499,6 +575,8 @@ impl FlowProxyApp {
             } else if let Some(group) = active_group {
                 let gname = group.name.clone();
                 let current_now = group.now.clone();
+                let profile = self.settings.active_profile_id.as_deref().unwrap_or_default();
+                let now = chrono::Utc::now().timestamp();
                 let search_kw = self.proxy_search_input.read(cx).value().to_lowercase();
                 let mut visible_nodes: Vec<String> = group
                     .all
@@ -529,6 +607,7 @@ impl FlowProxyApp {
                             delay_colors(node_info.and_then(|n| n.delay_ms), p);
                         let g_clone = gname.clone();
                         let n_clone = node_name.clone();
+                        let quality = self.node_history.quality(profile, &node_name, now);
 
                         div()
                             .id(SharedString::from(format!("node-card-{}-{}", idx, node_name)))
@@ -590,6 +669,24 @@ impl FlowProxyApp {
                                     )
                                     .child(m3_badge(delay_text, delay_bg, delay_fg)),
                             )
+                            .when_some(quality, |el, q| {
+                                let summary = if q.success == 0.0 {
+                                    format!("最近 {} 次测速均未成功", q.samples.len())
+                                } else {
+                                    format!("{:.1} 分 · 成功 {:.0}% · 均值 {:.0} · 抖动 {:.0} ms",
+                                            q.score, q.success * 100., q.mean, q.jitter)
+                                };
+                                el.child(div().text_size(px(11.)).text_color(p.on_surface_variant)
+                                        .child(summary))
+                                    .child(div().flex().items_end().gap(px(3.)).h(px(18.))
+                                        .children(q.samples.into_iter().map(|sample| {
+                                            let height = sample.map_or(18., |ms| {
+                                                3. + 15. * (ms as f32 / 500.).min(1.)
+                                            });
+                                            div().rounded(px(2.)).w(px(10.)).h(px(height))
+                                                .bg(if sample.is_none() { p.error } else { p.primary })
+                                        })))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_node(g_clone.clone(), n_clone.clone(), cx);
                             }))
