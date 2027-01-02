@@ -897,7 +897,7 @@ impl FlowProxyApp {
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.on_surface_variant)
-                                            .child("混合代理端口 (mixed-port，如 7897 / 17897)"),
+                                            .child("混合代理端口 (mixed-port，默认 7890)"),
                                     )
                                     .child(Input::new(&self.mixed_port_input)),
                             )

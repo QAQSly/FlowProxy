@@ -128,7 +128,7 @@ impl FlowProxyApp {
         let mixed_port_str = settings.mixed_port.to_string();
         let ctrl_port_str = settings.controller_port.to_string();
         let mixed_port_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("如 7897");
+            let mut s = InputState::new(window, cx).placeholder("如 7890");
             s.set_value(mixed_port_str, window, cx);
             s
         });
