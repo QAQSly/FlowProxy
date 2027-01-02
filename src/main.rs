@@ -2,7 +2,10 @@
 
 mod config;
 mod data;
+mod dev_git;
+mod dev_shell;
 mod diagnostics;
+mod store_access;
 mod routing;
 mod mcp;
 mod mihomo;

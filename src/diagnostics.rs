@@ -76,11 +76,14 @@ fn controller_port(controller: u16) -> Option<u64> {
         .and_then(|v| v["mixed-port"].as_u64())
 }
 
+pub fn proxy_ready(mixed: u16, controller: u16) -> bool {
+    controller_port(controller) == Some(u64::from(mixed)) && listening(mixed)
+}
+
 pub fn apply(changes: &[Change], expected: Option<(u16, u16)>) -> Result<Vec<Change>> {
     if let Some((mixed, controller)) = expected {
         ensure!(
-            controller_port(controller) == Some(u64::from(mixed))
-                && listening(mixed)
+            proxy_ready(mixed, controller)
                 && changes.iter().all(|c| local_port(&c.to) == Some(mixed)
                     && local_port(&c.from).is_some_and(|old| !listening(old))),
             "端口状态已变更，请重新检查"
@@ -177,6 +180,38 @@ pub fn inspect(settings: &AppSettings) -> (Vec<Finding>, Vec<Change>) {
             format!("系统代理与 {expected} 不同，请在仪表盘核对")
         };
         add("系统代理", ok, detail);
+        if server == expected {
+            match crate::store_access::enabled() {
+                Ok(true) => add("微软商店", true, "已允许商店访问本机代理".into()),
+                Ok(false) => add(
+                    "微软商店",
+                    true,
+                    "保持默认隔离。若首页加载失败，请查看「微软商店」".into(),
+                ),
+                Err(_) => add(
+                    "微软商店",
+                    false,
+                    "无法读取回环状态，请查看「微软商店」".into(),
+                ),
+            }
+        }
+    }
+    match crate::dev_git::read(crate::dev_git::Scope::GitHub) {
+        crate::dev_git::State::Local(p) => add(
+            "GitHub HTTPS",
+            p == port && ready,
+            if p == port {
+                format!("GitHub 专用端口 {p}，优先于全局设置")
+            } else {
+                format!("GitHub 专用端口 {p}，可在「开发工具」中更新至 {port}")
+            },
+        ),
+        crate::dev_git::State::Custom => add(
+            "GitHub HTTPS",
+            true,
+            "已有自定义配置，请单独检查".into(),
+        ),
+        _ => (),
     }
     for key in ["http.proxy", "https.proxy"] {
         let (ok, detail) = match git_setting(key) {

@@ -43,6 +43,7 @@ pub enum NavPage {
 pub struct FlowProxyApp {
     pub(crate) page: NavPage,
     pub(crate) diagnostics: crate::diagnostics::Diagnostics,
+    pub(crate) tools: crate::ui::views::tools::Tools,
     pub(crate) data: crate::ui::views::data::DataState,
     pub(crate) scene_name_input: Entity<InputState>,
     pub(crate) show_scenes: bool,
@@ -156,6 +157,7 @@ impl FlowProxyApp {
         let mut app = Self {
             page: NavPage::Dashboard,
             diagnostics: Default::default(),
+            tools: Default::default(),
             data: crate::ui::views::data::DataState::new(window, cx),
             scene_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("场景名称（如办公）")),
             show_scenes: false,
@@ -1372,7 +1374,13 @@ impl FlowProxyApp {
             cx.notify();
             return;
         }
+        if self.tools.busy || self.diagnostics.running {
+            self.set_toast("请等诊断或代理配置完成后再保存端口", true);
+            cx.notify();
+            return;
+        }
         self.diagnostics = Default::default();
+        self.tools = Default::default();
         self.settings.mixed_port = mixed_port;
         self.settings.controller_port = controller_port;
         self.persist();
@@ -1556,6 +1564,7 @@ impl FlowProxyApp {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.page = NavPage::Diagnostics;
+                            this.refresh_tools(cx);
                             cx.notify();
                         })),
                     )
@@ -1675,7 +1684,7 @@ impl Render for FlowProxyApp {
             NavPage::AppRules => "排除规则",
             NavPage::Profiles => "订阅管理",
             NavPage::Data => "流量与备份",
-            NavPage::Diagnostics => "网络诊断",
+            NavPage::Diagnostics => "网络诊断与工具",
             NavPage::Logs => "内核日志",
             NavPage::Settings => "设置",
         };
