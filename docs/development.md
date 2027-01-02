@@ -29,7 +29,7 @@ cargo build --release --locked --features embed-core,embed-geoip
 Get-FileHash .\target\release\flowproxy.exe -Algorithm SHA256
 ```
 
-`build.rs` 在编译时压缩输入。生成的 `target\release\flowproxy.exe` 可单独分发。发布工作流会重命名为 `FlowProxy-windows-x64.exe`。CI 的嵌入编译检查使用占位文件，实际离线启动需要真实内核和数据库。
+`build.rs` 在编译时压缩输入。生成的 `target\release\flowproxy.exe` 可单独分发。发布工作流会重命名为 `FlowProxy-windows-x64.exe`。CI 和发布工作流使用相同的真实内核与数据库准备脚本，并只将 EXE 复制到独立目录，验证资源解压、MCP 版本及离线 GeoIP 加载。
 
 ## Android ARM64
 
