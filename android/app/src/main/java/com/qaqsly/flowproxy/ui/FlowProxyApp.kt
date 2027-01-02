@@ -35,6 +35,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.qaqsly.flowproxy.core.AndroidUpdateInfo
 import com.qaqsly.flowproxy.core.AppUpdater
 import com.qaqsly.flowproxy.core.ConfigStore
@@ -185,16 +188,19 @@ fun FlowProxyApp(
     }
 
     // 轻量后台轮询核心运行状态
-    LaunchedEffect(settings.controllerPort) {
-        while (true) {
-            val snap = withContext(Dispatchers.IO) {
-                MihomoCore.fetchSnapshot(settings.controllerPort)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(settings.controllerPort, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val snap = withContext(Dispatchers.IO) {
+                    MihomoCore.fetchSnapshot(settings.controllerPort)
+                }
+                snapshot = snap
+                if (selectedGroup == null || snap.groups.none { it.name == selectedGroup }) {
+                    selectedGroup = snap.groups.firstOrNull()?.name
+                }
+                delay(2000)
             }
-            snapshot = snap
-            if (selectedGroup == null || snap.groups.none { it.name == selectedGroup }) {
-                selectedGroup = snap.groups.firstOrNull()?.name
-            }
-            delay(2000)
         }
     }
 
@@ -300,6 +306,11 @@ fun FlowProxyApp(
                                     runCatching { MihomoCore.setMode(settings.controllerPort, mode) }
                                 }
                             }
+                        },
+                        usageFile = store.usageFile,
+                        onSceneChange = { next, message, reload ->
+                            updateSettings(next, reloadCore = reload)
+                            snackbarMsg = message
                         },
                         checks = checks,
                         checking = checking,
@@ -583,6 +594,8 @@ private fun DashboardScreen(
     snapshot: RuntimeSnapshot,
     vpnRunning: Boolean,
     sites: List<SiteStatus>,
+    usageFile: java.io.File,
+    onSceneChange: (AppSettings, String, Boolean) -> Unit,
     checks: List<String>,
     checking: Boolean,
     onToggleVpn: () -> Unit,
@@ -654,6 +667,9 @@ private fun DashboardScreen(
                 }
             }
         }
+
+        item { ScenesCard(settings, onSceneChange) }
+        item { UsageCard(usageFile, vpnRunning) }
 
         if (snapshot.running) {
             item {

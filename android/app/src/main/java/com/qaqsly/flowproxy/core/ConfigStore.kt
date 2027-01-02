@@ -28,6 +28,7 @@ class ConfigStore(private val context: Context) {
     private val settingsFile: File = File(dataDir, "settings.json")
     val runtimeConfigFile: File = File(dataDir, "runtime_config.yaml")
     val coreWorkDir: File = dataDir
+    val usageFile: File = File(context.noBackupFilesDir, "usage.json")
 
     fun loadSettings(): AppSettings {
         if (!settingsFile.exists()) return AppSettings()
@@ -72,6 +73,7 @@ class ConfigStore(private val context: Context) {
                 excludedPackages = pkgs,
                 domainRules = DomainCodec.read(j, "excludedDomains"),
                 whitelist = j.optBoolean("whitelist"),
+                scenes = SceneCodec.read(j),
                 profiles = profiles
             )
         } catch (_: Exception) {
@@ -92,6 +94,7 @@ class ConfigStore(private val context: Context) {
             put("excludedPackages", JSONArray(s.excludedPackages.toList()))
             put("domain_rules", DomainCodec.write(s.domainRules))
             put("whitelist", s.whitelist)
+            put("mobile_scenes", SceneCodec.write(s.scenes))
             val pArr = JSONArray()
             for (p in s.profiles) {
                 pArr.put(JSONObject().apply {

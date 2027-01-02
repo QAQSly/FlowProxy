@@ -106,6 +106,7 @@ data class AppSettings(
     val excludedPackages: Set<String> = emptySet(),
     val domainRules: List<DomainRule> = listOf(DomainRule("local")),
     val whitelist: Boolean = false,
+    val scenes: List<MobileScene> = emptyList(),
     val profiles: List<ProfileItem> = emptyList()
 )
 

@@ -1,6 +1,7 @@
 package com.qaqsly.flowproxy.core
 
 import com.qaqsly.flowproxy.model.AppSettings
+import com.qaqsly.flowproxy.model.MobileScene
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -48,6 +49,7 @@ object SyncManager {
             put("excluded_packages", JSONArray(settings.excludedPackages.toList()))
             put("exclusion_mode", if (settings.whitelist) "whitelist" else "blacklist")
             put("domain_rules", DomainCodec.write(settings.domainRules))
+            put("mobile_scenes", SceneCodec.write(settings.scenes.filterNot { it.name == MobileScene.PREVIOUS }))
             val direct = settings.domainRules.filter {
                 it.enabled && it.kind == "domain_suffix" &&
                     (it.target == "DIRECT" || (!settings.whitelist && it.target.isBlank()))
@@ -89,11 +91,14 @@ object SyncManager {
             else -> error("备份中的分流模式不受支持")
         }
         // 同类型同匹配条件仅保留一条，避免旧版直连规则覆盖自定义目标。
-        val combined = (incoming + current.domainRules).distinctBy { it.kind to it.pattern.lowercase() }
+        val priority = if (root.has("domain_rules")) incoming + current.domainRules else current.domainRules + incoming
+        val combined = priority.distinctBy { it.kind to it.pattern.lowercase() }
+        val scenes = SceneCodec.read(root).filterNot { it.name == MobileScene.PREVIOUS }
         return current.copy(
             userAgent = root.optString("user_agent").trim().ifBlank { current.userAgent },
             excludedPackages = packages,
             whitelist = whitelist,
+            scenes = (current.scenes + scenes).distinctBy { it.name.lowercase() },
             domainRules = combined
         )
     }
@@ -101,7 +106,7 @@ object SyncManager {
     fun applyPayload(rawJson: String, current: AppSettings, store: ConfigStore): SyncResult {
         val root = JSONObject(rawJson)
         val tempSettings = mergeRules(root, current)
-        val skipped = listOf("app_rules", "smart_groups").sumOf { root.optJSONArray(it)?.length() ?: 0 }
+        val skipped = listOf("app_rules", "smart_groups", "scenes").sumOf { root.optJSONArray(it)?.length() ?: 0 }
         var failed = 0
         val existingUrls = current.profiles.map { it.url.trim() }.toMutableSet()
         val profiles = current.profiles.toMutableList()

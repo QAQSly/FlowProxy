@@ -127,6 +127,15 @@ object MihomoCore {
 
     fun isProcessAlive(): Boolean = process?.isAlive == true
 
+    internal fun traffic(port: Int): Traffic {
+        val req = Request.Builder().url("http://127.0.0.1:$port/connections").build()
+        localClient.newCall(req).execute().use { response ->
+            check(response.isSuccessful)
+            val obj = JSONObject(response.body?.string() ?: "{}")
+            return Traffic(obj.getLong("uploadTotal"), obj.getLong("downloadTotal"))
+        }
+    }
+
     internal fun traces(port: Int): List<RouteTrace> {
         val req = Request.Builder().url("http://127.0.0.1:$port/connections").build()
         localClient.newCall(req).execute().use { response ->
