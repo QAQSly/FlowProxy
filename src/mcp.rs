@@ -207,6 +207,11 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "diagnose_network",
+            "description": "检查控制端口、混合端口、Git、系统代理、DNS、GeoIP 和运行配置，不更改代理设置。",
+            "inputSchema": {"type":"object","properties":{}}
+        },
+        {
             "name": "check_network",
             "description": "并发检测常用网站（Google、GitHub、YouTube、ChatGPT、Cloudflare、Bilibili、Baidu）连通性与延迟，并可选查询当前出口 IP。",
             "inputSchema": {
@@ -232,6 +237,10 @@ fn tool_definitions() -> Value {
 
 fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
     match name {
+        "diagnose_network" => {
+            let (findings, _) = crate::diagnostics::inspect(&load_settings());
+            serde_json::to_string_pretty(&findings).map_err(|err| err.to_string())
+        }
         "get_status" => {
             let settings = load_settings();
             let snap = MihomoManager::fetch_snapshot(settings.controller_port);
@@ -547,6 +556,7 @@ fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
                 "sites": sites.iter().map(|s| json!({
                     "name": s.name,
                     "ok": s.ok.unwrap_or(false),
+                    "reason": s.reason,
                     "latency_ms": s.latency_ms
                 })).collect::<Vec<_>>()
             });

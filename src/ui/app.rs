@@ -35,12 +35,14 @@ pub enum NavPage {
     AppRules,
     Profiles,
     Data,
+    Diagnostics,
     Logs,
     Settings,
 }
 
 pub struct FlowProxyApp {
     pub(crate) page: NavPage,
+    pub(crate) diagnostics: crate::diagnostics::Diagnostics,
     pub(crate) data: crate::ui::views::data::DataState,
     pub(crate) scene_name_input: Entity<InputState>,
     pub(crate) show_scenes: bool,
@@ -153,6 +155,7 @@ impl FlowProxyApp {
 
         let mut app = Self {
             page: NavPage::Dashboard,
+            diagnostics: Default::default(),
             data: crate::ui::views::data::DataState::new(window, cx),
             scene_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("场景名称（如办公）")),
             show_scenes: false,
@@ -1359,23 +1362,17 @@ impl FlowProxyApp {
             return;
         }
 
+        if self.snapshot.core_running || self.mihomo.is_child_running() {
+            self.set_toast("请先停止服务再保存端口，避免系统代理指向尚未启用的端口", true);
+            cx.notify();
+            return;
+        }
+        self.diagnostics = Default::default();
         self.settings.mixed_port = mixed_port;
         self.settings.controller_port = controller_port;
         self.persist();
 
-        // 如果系统代理处于开启状态，同步更新 Windows 注册表端口
-        if self.settings.system_proxy {
-            let _ = set_system_proxy(true, mixed_port, &self.settings.bypass_domains);
-        }
-
-        if self.snapshot.core_running {
-            self.set_toast("端口已保存，请停止并重新启动内核以应用新端口", false);
-        } else {
-            self.set_toast(
-                format!("端口已保存（代理 {} / 控制 {}）", mixed_port, controller_port),
-                false,
-            );
-        }
+        self.set_toast(format!("端口已保存（代理 {mixed_port} / 控制 {controller_port}）"), false);
         cx.notify();
     }
 
@@ -1550,6 +1547,15 @@ impl FlowProxyApp {
                     )
                     .child(
                         nav_rail_item(
+                            "nav-diagnostics", "诊断", IconName::Zap, self.page == NavPage::Diagnostics, None, p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.page = NavPage::Diagnostics;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        nav_rail_item(
                             "nav-logs",
                             "日志",
                             IconName::File,
@@ -1664,6 +1670,7 @@ impl Render for FlowProxyApp {
             NavPage::AppRules => "排除规则",
             NavPage::Profiles => "订阅管理",
             NavPage::Data => "流量与备份",
+            NavPage::Diagnostics => "网络诊断",
             NavPage::Logs => "内核日志",
             NavPage::Settings => "设置",
         };
@@ -1780,6 +1787,7 @@ impl Render for FlowProxyApp {
                                     self.render_profiles(&p, cx).into_any_element()
                                 }
                                 NavPage::Data => self.render_data(&p, cx).into_any_element(),
+                                NavPage::Diagnostics => self.render_diagnostics(&p, cx).into_any_element(),
                                 NavPage::Logs => self.render_logs(&p, cx).into_any_element(),
                                 NavPage::Settings => {
                                     self.render_settings(&p, cx).into_any_element()

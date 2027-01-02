@@ -2,6 +2,7 @@
 
 mod config;
 mod data;
+mod diagnostics;
 mod routing;
 mod mcp;
 mod mihomo;

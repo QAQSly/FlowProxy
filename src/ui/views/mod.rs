@@ -1,5 +1,6 @@
 mod connections;
 pub mod data;
+mod diagnostics;
 pub mod scenes;
 mod dashboard;
 mod logs;

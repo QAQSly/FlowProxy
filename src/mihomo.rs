@@ -720,7 +720,8 @@ impl MihomoManager {
         for site in sites {
             handles.push(std::thread::spawn(move || {
                 let mut builder = reqwest::blocking::Client::builder()
-                    .user_agent("Mozilla/5.0 FlowProxy/0.2")
+                    .no_proxy()
+                    .user_agent(concat!("Mozilla/5.0 FlowProxy/", env!("CARGO_PKG_VERSION")))
                     .timeout(Duration::from_secs(5));
                 if use_proxy {
                     if let Ok(p) = reqwest::Proxy::all(format!("http://127.0.0.1:{}", proxy_port)) {
@@ -730,12 +731,19 @@ impl MihomoManager {
                 let start = std::time::Instant::now();
                 let res = builder.build().and_then(|c| c.get(&site.url).send());
                 match res {
-                    Ok(resp) if resp.status().as_u16() < 500 => SiteStatus {
+                    Ok(resp) if resp.status().is_success() => SiteStatus {
                         ok: Some(true),
+                        reason: None,
                         latency_ms: Some(start.elapsed().as_millis() as u32),
                         ..site
                     },
-                    _ => SiteStatus {
+                    failure => SiteStatus {
+                        reason: Some(match failure {
+                            Ok(response) => crate::diagnostics::http_status(response.status().as_u16()),
+                            Err(error) if error.is_timeout() => "连接超时".into(),
+                            Err(error) if error.is_connect() => "连接失败".into(),
+                            _ => "请求失败".into(),
+                        }),
                         ok: Some(false),
                         latency_ms: None,
                         ..site
@@ -792,12 +800,14 @@ impl MihomoManager {
 
     /// 读取并解析最近 N 条内核日志
     pub fn read_recent_logs(max_lines: usize) -> Vec<LogEntry> {
-        let Ok(content) = std::fs::read_to_string(Self::core_log_path()) else {
-            return Vec::new();
-        };
-        let lines: Vec<&str> = content.lines().rev().take(max_lines).collect();
-        lines
-            .into_iter()
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(Self::core_log_path()) else { return vec![] };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = len.saturating_sub(256 * 1024);
+        if file.seek(SeekFrom::Start(start)).is_err() { return vec![]; }
+        let mut bytes = Vec::new();
+        if file.take(256 * 1024).read_to_end(&mut bytes).is_err() { return vec![]; }
+        String::from_utf8_lossy(&bytes).lines().rev().take(max_lines)
             .map(|line| parse_log_line(line))
             .collect()
     }

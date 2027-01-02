@@ -454,6 +454,7 @@ pub struct SiteStatus {
     pub name: String,
     pub url: String,
     pub ok: Option<bool>,
+    pub reason: Option<String>,
     pub latency_ms: Option<u32>,
 }
 
@@ -464,42 +465,49 @@ impl SiteStatus {
                 name: "Google".into(),
                 url: "https://www.google.com/generate_204".into(),
                 ok: None,
+                reason: None,
                 latency_ms: None,
             },
             Self {
                 name: "GitHub".into(),
                 url: "https://github.com".into(),
                 ok: None,
+                reason: None,
                 latency_ms: None,
             },
             Self {
                 name: "YouTube".into(),
                 url: "https://www.youtube.com/generate_204".into(),
                 ok: None,
+                reason: None,
                 latency_ms: None,
             },
             Self {
                 name: "ChatGPT".into(),
                 url: "https://chatgpt.com".into(),
                 ok: None,
+                reason: None,
                 latency_ms: None,
             },
             Self {
                 name: "Cloudflare".into(),
                 url: "https://1.1.1.1/cdn-cgi/trace".into(),
                 ok: None,
+                reason: None,
                 latency_ms: None,
             },
             Self {
                 name: "Bilibili".into(),
                 url: "https://www.bilibili.com".into(),
                 ok: None,
+                reason: None,
                 latency_ms: None,
             },
             Self {
                 name: "Baidu".into(),
                 url: "https://www.baidu.com".into(),
                 ok: None,
+                reason: None,
                 latency_ms: None,
             },
         ]
