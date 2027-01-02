@@ -7,7 +7,7 @@ use gpui_kit::{Context, div, px};
 
 impl FlowProxyApp {
     pub(crate) fn diagnose(&mut self, cx: &mut Context<Self>) {
-        if self.diagnostics.running {
+        if self.diagnostics.running || self.tools.busy {
             return;
         }
         let settings = self.settings.clone();
@@ -30,7 +30,7 @@ impl FlowProxyApp {
     }
 
     fn fix_git(&mut self, undo: bool, cx: &mut Context<Self>) {
-        if self.diagnostics.running {
+        if self.diagnostics.running || self.tools.busy {
             return;
         }
         let expected = (!undo).then_some((self.settings.mixed_port, self.settings.controller_port));
@@ -68,7 +68,7 @@ impl FlowProxyApp {
         .detach();
     }
 
-    pub(crate) fn render_diagnostics(
+    pub(crate) fn render_checks(
         &self,
         p: &M3Palette,
         cx: &mut Context<Self>,

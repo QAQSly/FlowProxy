@@ -78,6 +78,17 @@ pub fn pick_mihomo_binary() -> Option<PathBuf> {
         .pick_file()
 }
 
+#[cfg(windows)]
+pub fn system_directory() -> anyhow::Result<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut dir = vec![0; 32768];
+    // SAFETY: size is the number of UTF-16 code units in the writable buffer.
+    let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
+    anyhow::ensure!(len > 0 && len < dir.len(), "无法定位 Windows 系统目录");
+    Ok(OsString::from_wide(&dir[..len]).into())
+}
+
 /// 检测当前进程是否拥有管理员权限（TUN 模式需要）
 #[cfg(windows)]
 pub fn is_elevated() -> bool {
