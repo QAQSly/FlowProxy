@@ -19,6 +19,12 @@
 - **Windows**：下载 `FlowProxy-windows-x64.exe` 直接双击运行（开启 TUN 模式请以管理员身份运行）。
 - **Android**：下载 `FlowProxy-android-arm64.apk` 直接安装运行。
 
+### Windows 离线加载 GeoIP
+
+Windows 单文件发布版内置 [MetaCubeX GeoIP 数据库](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest)。启动内核时，若 `%APPDATA%\FlowProxy\Country.mmdb` 缺失或为空，客户端会解压内置副本。已有的非空文件会保留。其他规则数据（如 GeoSite）仍可能需要下载。
+
+从源码构建同款发布版时，将 `mihomo.exe` 和下载的 `geoip.metadb` 分别放到 `core/mihomo.exe` 和 `core/Country.mmdb`，再运行 `cargo build --release --locked --features embed-core,embed-geoip`。
+
 ### AI / MCP 接入示例（Windows）
 
 在支持 MCP 的 AI 客户端配置中加入（也可直接在软件「设置 → AI / MCP 集成」一键复制）：

@@ -3,6 +3,7 @@ package com.qaqsly.flowproxy.core
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
+import com.qaqsly.flowproxy.BuildConfig
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -18,7 +19,7 @@ data class AndroidUpdateInfo(
 )
 
 object AppUpdater {
-    const val CURRENT_VERSION = "0.6.1"
+    val CURRENT_VERSION = BuildConfig.VERSION_NAME
     private const val RELEASES_API = "https://api.github.com/repos/QAQSly/FlowProxy/releases/latest"
 
     private fun parseSemver(v: String): Triple<Int, Int, Int> {

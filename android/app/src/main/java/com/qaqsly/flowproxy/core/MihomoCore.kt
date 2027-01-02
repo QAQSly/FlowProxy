@@ -122,7 +122,7 @@ object MihomoCore {
                 }
             }
         }
-        // 兜底清理任何残留的 libmihomo.so 进程，确保 7897/9097 端口彻底释放
+        // 兜底清理任何残留的 libmihomo.so 进程，确保混合代理和控制端口彻底释放
         try {
             Runtime.getRuntime().exec(arrayOf("sh", "-c", "pkill -9 -f libmihomo.so || true")).waitFor(400, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {

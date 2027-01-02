@@ -323,7 +323,7 @@ impl Default for AppSettings {
         Self {
             dark_mode: false,
             seed_color: SeedColor::Indigo,
-            mixed_port: 7897,
+            mixed_port: 7890,
             controller_port: 9097,
             proxy_mode: ProxyMode::Rule,
             system_proxy: false,
@@ -546,6 +546,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_ports_and_saved_overrides() {
+        let mut settings = AppSettings::default();
+        assert_eq!((settings.mixed_port, settings.controller_port), (7890, 9097));
+        settings.mixed_port = 17890;
+        let json = serde_json::to_string(&settings).unwrap();
+        let saved: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!((saved.mixed_port, saved.controller_port), (17890, 9097));
+    }
+
+    #[test]
     fn test_app_exclusion_rule_generation() {
         let r1 = AppExclusionRule {
             id: "1".into(),
@@ -554,8 +564,12 @@ mod tests {
             kind: AppRuleKind::ProcessName,
             enabled: true,
             note: String::new(),
+            target: String::new(),
         };
-        assert_eq!(r1.to_mihomo_rule("DIRECT"), "PROCESS-NAME,WeChat.exe,DIRECT");
+        assert_eq!(
+            r1.to_mihomo_rule(r1.resolved_target("DIRECT")),
+            "PROCESS-NAME,WeChat.exe,DIRECT"
+        );
 
         let r2 = AppExclusionRule {
             id: "2".into(),
@@ -564,10 +578,11 @@ mod tests {
             kind: AppRuleKind::Directory,
             enabled: true,
             note: String::new(),
+            target: " REJECT ".into(),
         };
         assert_eq!(
-            r2.to_mihomo_rule("DIRECT"),
-            r"PROCESS-PATH-REGEX,^C:\\Program Files \(x86\)\\Steam[\\/].*,DIRECT"
+            r2.to_mihomo_rule(r2.resolved_target("DIRECT")),
+            r"PROCESS-PATH-REGEX,^C:\\Program Files \(x86\)\\Steam[\\/].*,REJECT"
         );
     }
 }

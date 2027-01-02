@@ -61,11 +61,12 @@ class ConfigStore(private val context: Context) {
             val modeStr = j.optString("proxyMode", "rule")
             val mode = ProxyMode.entries.firstOrNull { it.mihomoValue == modeStr } ?: ProxyMode.RULE
 
+            val defaults = AppSettings()
             AppSettings(
                 darkMode = j.optBoolean("darkMode", false),
                 dynamicColor = j.optBoolean("dynamicColor", true),
-                mixedPort = j.optInt("mixedPort", 7897),
-                controllerPort = j.optInt("controllerPort", 9097),
+                mixedPort = j.optInt("mixedPort", defaults.mixedPort),
+                controllerPort = j.optInt("controllerPort", defaults.controllerPort),
                 proxyMode = mode,
                 userAgent = j.optString("userAgent", ""),
                 verifyTls = j.optBoolean("verifyTls", true),

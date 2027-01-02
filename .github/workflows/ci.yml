@@ -27,3 +27,11 @@ jobs:
 
       - name: Check compilation
         run: cargo check --locked
+
+      - name: Check Windows embedding with local fixtures
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force core | Out-Null
+          Set-Content core/mihomo.exe "test core"
+          Set-Content core/Country.mmdb "test database"
+          cargo check --locked --features embed-core,embed-geoip

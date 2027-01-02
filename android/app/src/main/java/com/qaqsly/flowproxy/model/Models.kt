@@ -73,7 +73,7 @@ data class RuntimeSnapshot(
 data class AppSettings(
     val darkMode: Boolean = false,
     val dynamicColor: Boolean = true,
-    val mixedPort: Int = 7897,
+    val mixedPort: Int = 7890,
     val controllerPort: Int = 9097,
     val proxyMode: ProxyMode = ProxyMode.RULE,
     val userAgent: String = "",
