@@ -28,13 +28,13 @@ jobs:
       - name: Check compilation
         run: cargo check --locked
 
-      - name: Check Windows embedding with local fixtures
+      - name: Check real offline resources with an isolated Windows binary
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force core | Out-Null
-          Set-Content core/mihomo.exe "test core"
-          Set-Content core/Country.mmdb "test database"
-          cargo check --locked --features embed-core,embed-geoip
+          ./.github/scripts/prepare-windows.ps1
+          cargo build --locked --features embed-core,embed-geoip
+          if ($LASTEXITCODE -ne 0) { throw "Embedded Windows build failed" }
+          ./.github/scripts/test-windows-package.ps1 -Binary ./target/debug/flowproxy.exe
 
   check-android:
     runs-on: ubuntu-latest
