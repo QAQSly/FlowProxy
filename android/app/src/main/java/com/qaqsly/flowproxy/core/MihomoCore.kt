@@ -57,7 +57,7 @@ object MihomoCore {
         val f = File(store.coreWorkDir, "core.log")
         if (!f.exists()) return null
         return try {
-            f.readLines().lastOrNull { it.isNotBlank() }?.trim()
+            diagnosticTail(f).lastOrNull()?.trim()
         } catch (_: Exception) {
             null
         }
@@ -78,7 +78,7 @@ object MihomoCore {
         val logFile = File(store.coreWorkDir, "core.log")
         if (logFile.exists()) {
             try {
-                logFile.readLines().takeLast(60).forEach { sb.appendLine(it) }
+                diagnosticTail(logFile).forEach { sb.appendLine(it) }
             } catch (e: Exception) {
                 sb.appendLine("read core.log error: ${e.message}")
             }

@@ -336,7 +336,7 @@ fun FlowProxyApp(
                             val text = MihomoCore.readDiagnosticLog(context, store)
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("FlowProxyLog", text))
-                            snackbarMsg = "完整诊断日志已复制到剪贴板"
+                            snackbarMsg = "已复制诊断摘要，请在分享前核对域名与 IP"
                         }
                     )
 
@@ -545,7 +545,7 @@ fun FlowProxyApp(
                             val text = MihomoCore.readDiagnosticLog(context, store)
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("FlowProxyLog", text))
-                            snackbarMsg = "完整诊断日志已复制到剪贴板"
+                            snackbarMsg = "已复制诊断摘要，请在分享前核对域名与 IP"
                         },
                         onCheckUpdate = {
                             scope.launch(Dispatchers.IO) {
@@ -654,7 +654,7 @@ private fun DashboardScreen(
                             )
                             Spacer(Modifier.height(6.dp))
                             OutlinedButton(onClick = onCopyDiagnosticLog) {
-                                Text("复制完整诊断日志")
+                                Text("复制诊断摘要")
                             }
                         }
                     }
@@ -1245,7 +1245,7 @@ private fun SettingsScreen(
                         }
                     }
                     OutlinedButton(onClick = onCopyLog, modifier = Modifier.fillMaxWidth()) {
-                        Text("一键复制完整内核诊断日志")
+                        Text("一键复制诊断摘要")
                     }
                 }
             }

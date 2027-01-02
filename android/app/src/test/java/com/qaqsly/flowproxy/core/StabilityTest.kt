@@ -9,6 +9,19 @@ import org.junit.Test
 import java.io.File
 
 class StabilityTest {
+    @Test fun copiedDiagnosticsBoundLineCountAndHideLinks() {
+        val log = File.createTempFile("diagnostic", ".log")
+        try {
+            log.writeText("x".repeat(70_000) + "\n" + "line\n".repeat(100) +
+                "failed https://example.org/sub?token=private\n")
+            val tail = diagnosticTail(log)
+            assertEquals(60, tail.size)
+            assertEquals("failed [链接已隐藏]", tail.last())
+        } finally {
+            log.delete()
+        }
+    }
+
     @Test fun routeTraceAndDiagnosticLabels() {
         val sample = JSONArray("""[{"metadata":{"host":"example.test"},"rule":"Domain","rulePayload":"example.test","chains":["node","group"]}]""")
         val trace = readTraces(sample).single()

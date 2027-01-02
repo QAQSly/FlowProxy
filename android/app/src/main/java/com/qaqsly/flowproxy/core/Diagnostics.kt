@@ -82,3 +82,20 @@ internal fun rankDelay(history: List<Int>, current: Int): Double {
     val failures = (samples.size - good.size).toDouble() / samples.size
     return mean + 0.5 * jitter + 1000 * failures
 }
+
+private val linkPattern = Regex("""(?i)https?://[^\s"']+""")
+
+internal fun diagnosticTail(file: File): List<String> {
+    val (truncated, content) = java.io.RandomAccessFile(file, "r").use { input ->
+        val size = input.length()
+        val bytes = ByteArray(minOf(size, 64L * 1024L).toInt())
+        input.seek(size - bytes.size)
+        input.readFully(bytes)
+        (size > bytes.size) to bytes.toString(Charsets.UTF_8)
+    }
+    return content.lineSequence()
+        .drop(if (truncated) 1 else 0)
+        .filter { it.isNotBlank() }
+        .toList().takeLast(60)
+        .map { linkPattern.replace(it, "[链接已隐藏]") }
+}
