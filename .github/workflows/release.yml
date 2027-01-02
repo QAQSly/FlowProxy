@@ -50,8 +50,17 @@ jobs:
           Remove-Item -Force "mihomo.zip"
           Remove-Item -Recurse -Force "mihomo_tmp"
 
-      - name: Build single-file release executable (with embedded mihomo core)
-        run: cargo build --release --locked --features embed-core
+      - name: Download and verify Mihomo GeoIP database
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/tags/latest"
+          $asset = $release.assets | Where-Object name -eq "geoip.metadb"
+          Invoke-WebRequest $asset.browser_download_url -OutFile "core/Country.mmdb" -MaximumRetryCount 3
+          $hash = (Get-FileHash "core/Country.mmdb" -Algorithm SHA256).Hash
+          if ($asset.digest -ne "sha256:$hash") { throw "GeoIP database checksum mismatch" }
+
+      - name: Build single-file release executable with Mihomo and GeoIP
+        run: cargo build --release --locked --features embed-core,embed-geoip
 
       - name: Prepare standalone EXE and SHA256
         shell: pwsh

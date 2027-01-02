@@ -25,6 +25,25 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 #[cfg(all(feature = "embed-core", target_os = "windows"))]
 const EMBEDDED_MIHOMO_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mihomo.exe.gz"));
 
+/// 在内核解析 GEOIP 规则前准备数据库。保留用户或内核已更新的非空文件。
+#[cfg(any(test, all(windows, feature = "embed-geoip")))]
+fn ensure_geoip(dir: &std::path::Path, compressed: &[u8]) -> Result<()> {
+    let target = dir.join("Country.mmdb");
+    if target.is_file() && target.metadata()?.len() > 0 {
+        return Ok(());
+    }
+
+    // 同目录临时文件保证解压失败时不会留下半个数据库。
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut decoder = flate2::read::GzDecoder::new(compressed);
+    anyhow::ensure!(
+        std::io::copy(&mut decoder, &mut tmp)? > 0,
+        "GeoIP 数据库为空"
+    );
+    tmp.persist(target)?;
+    Ok(())
+}
+
 struct ManagedChild {
     child: Mutex<Option<Child>>,
 }
@@ -275,6 +294,13 @@ impl MihomoManager {
 
         let config_path = generate_runtime_config(settings)?;
         let work_dir = app_data_dir();
+
+        #[cfg(all(windows, feature = "embed-geoip"))]
+        ensure_geoip(
+            &work_dir,
+            include_bytes!(concat!(env!("OUT_DIR"), "/Country.mmdb.gz")),
+        )
+        .context("无法解压内置 GeoIP 数据库 Country.mmdb")?;
 
         let log_file = OpenOptions::new()
             .create(true)
@@ -813,6 +839,35 @@ fn extract_kv(line: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::config::load_settings;
+
+    #[test]
+    fn geoip_seeds_missing_or_empty_database_and_preserves_updates() -> Result<()> {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Country.mmdb");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"bundled")?;
+        let data = encoder.finish()?;
+
+        ensure_geoip(dir.path(), &data)?;
+        assert_eq!(std::fs::read(&path)?, b"bundled");
+        std::fs::write(&path, b"")?;
+        ensure_geoip(dir.path(), &data)?;
+        assert_eq!(std::fs::read(&path)?, b"bundled");
+        std::fs::write(&path, b"updated")?;
+        ensure_geoip(dir.path(), &data)?;
+        assert_eq!(std::fs::read(&path)?, b"updated");
+        Ok(())
+    }
+
+    #[test]
+    fn geoip_does_not_publish_partial_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(ensure_geoip(dir.path(), b"bad gzip").is_err());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     #[ignore]
