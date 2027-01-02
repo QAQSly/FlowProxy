@@ -13,6 +13,8 @@ import com.qaqsly.flowproxy.MainActivity
 import hev.htproxy.TProxyService
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * 原生 Android VpnService：
@@ -24,7 +26,17 @@ import java.util.concurrent.Executors
  */
 class FlowVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newSingleThreadScheduledExecutor()
+    private var sampler: ScheduledFuture<*>? = null
+    private var session: UsageSession? = null
+
+    private fun recordTraffic() {
+        val active = session ?: return
+        if (MihomoCore.isProcessAlive()) {
+            // 读取失败时保留基线，下一次成功取样会补上本次差值。
+            runCatching { active.sample(MihomoCore.traffic(active.port)) }
+        }
+    }
 
     companion object {
         const val ACTION_START = "com.qaqsly.flowproxy.ACTION_START"
@@ -137,6 +149,10 @@ class FlowVpnService : VpnService() {
         try {
             TProxyService.TProxyStartService(tproxyCfg.absolutePath, pfd.fd)
             isRunning = true
+            session = runCatching { UsageSession(store.usageFile, settings.controllerPort) }.getOrNull()
+            if (session != null) {
+                sampler = worker.scheduleWithFixedDelay(::recordTraffic, 60, 60, TimeUnit.SECONDS)
+            }
             val nm = getSystemService(NotificationManager::class.java)
             nm.notify(NOTIF_ID, buildNotification("FlowProxy 代理服务运行中"))
         } catch (e: Exception) {
@@ -146,6 +162,10 @@ class FlowVpnService : VpnService() {
     }
 
     private fun stopVpnInternal(stopServiceSelf: Boolean) {
+        sampler?.cancel(false)
+        sampler = null
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) recordTraffic()
+        session = null
         isRunning = false
         try {
             if (TProxyService.TProxyIsRunning()) {

@@ -65,6 +65,7 @@ impl FlowProxyApp {
             .flex()
             .flex_col()
             .gap(px(18.))
+            .child(self.render_scenes(p, cx))
             // 顶部模式切换 + 核心说明卡
             .child(
                 m3_card(p)

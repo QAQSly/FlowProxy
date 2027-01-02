@@ -35,9 +35,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.qaqsly.flowproxy.core.AndroidUpdateInfo
 import com.qaqsly.flowproxy.core.AppUpdater
 import com.qaqsly.flowproxy.core.ConfigStore
+import com.qaqsly.flowproxy.core.checkNetwork
+import com.qaqsly.flowproxy.core.RouteTrace
+import com.qaqsly.flowproxy.core.rankDelay
 import com.qaqsly.flowproxy.core.FlowVpnService
 import com.qaqsly.flowproxy.core.MihomoCore
 import com.qaqsly.flowproxy.model.*
@@ -55,7 +61,7 @@ import java.util.Locale
 private enum class Tab(val label: String, val icon: ImageVector) {
     DASHBOARD("仪表盘", Icons.Rounded.Dashboard),
     PROXIES("节点", Icons.Rounded.Public),
-    RULES("排除", Icons.Rounded.Shield),
+    RULES("分流", Icons.Rounded.Shield),
     PROFILES("订阅", Icons.Rounded.Layers),
     SETTINGS("设置", Icons.Rounded.Settings)
 }
@@ -73,6 +79,8 @@ fun FlowProxyApp(
     var currentTab by remember { mutableStateOf(Tab.DASHBOARD) }
     var selectedGroup by remember { mutableStateOf<String?>(null) }
     var sites by remember { mutableStateOf(SiteStatus.defaults()) }
+    var checks by remember { mutableStateOf<List<String>>(emptyList()) }
+    var checking by remember { mutableStateOf(false) }
     var installedApps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
     var appsLoaded by remember { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<AndroidUpdateInfo?>(null) }
@@ -88,7 +96,7 @@ fun FlowProxyApp(
                 withContext(Dispatchers.Main) {
                     settings = res.updatedSettings
                     store.saveSettings(res.updatedSettings)
-                    snackbarMsg = "同步完成：新增 ${res.addedProfiles} 个订阅、${res.addedDomains} 条域名排除"
+                    snackbarMsg = res.message
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -107,7 +115,7 @@ fun FlowProxyApp(
                 withContext(Dispatchers.Main) {
                     settings = res.updatedSettings
                     store.saveSettings(res.updatedSettings)
-                    snackbarMsg = "扫码同步成功：新增 ${res.addedProfiles} 个订阅、${res.addedDomains} 条域名排除"
+                    snackbarMsg = res.message
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -166,6 +174,7 @@ fun FlowProxyApp(
                     val snap = MihomoCore.fetchSnapshot(next.controllerPort)
                     withContext(Dispatchers.Main) { snapshot = snap }
                 } catch (_: Exception) {
+                    withContext(Dispatchers.Main) { snackbarMsg = "配置未生效，请检查订阅与分流规则" }
                 }
             }
         }
@@ -179,16 +188,19 @@ fun FlowProxyApp(
     }
 
     // 轻量后台轮询核心运行状态
-    LaunchedEffect(settings.controllerPort) {
-        while (true) {
-            val snap = withContext(Dispatchers.IO) {
-                MihomoCore.fetchSnapshot(settings.controllerPort)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(settings.controllerPort, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val snap = withContext(Dispatchers.IO) {
+                    MihomoCore.fetchSnapshot(settings.controllerPort)
+                }
+                snapshot = snap
+                if (selectedGroup == null || snap.groups.none { it.name == selectedGroup }) {
+                    selectedGroup = snap.groups.firstOrNull()?.name
+                }
+                delay(2000)
             }
-            snapshot = snap
-            if (selectedGroup == null || snap.groups.none { it.name == selectedGroup }) {
-                selectedGroup = snap.groups.firstOrNull()?.name
-            }
-            delay(2000)
         }
     }
 
@@ -295,15 +307,28 @@ fun FlowProxyApp(
                                 }
                             }
                         },
+                        usageFile = store.usageFile,
+                        onSceneChange = { next, message, reload ->
+                            updateSettings(next, reloadCore = reload)
+                            snackbarMsg = message
+                        },
+                        checks = checks,
+                        checking = checking,
                         onCheckSites = {
-                            scope.launch(Dispatchers.IO) {
-                                val updated = SiteStatus.defaults().map { s ->
-                                    async { MihomoCore.checkSite(settings.mixedPort, snapshot.running, s) }
-                                }.awaitAll()
-                                withContext(Dispatchers.Main) {
-                                    sites = updated
-                                    val okCount = updated.count { it.ok == true }
-                                    snackbarMsg = "常用网站检测完成：$okCount/${updated.size} 可访问"
+                            checking = true
+                            val current = settings
+                            val viaProxy = snapshot.running || FlowVpnService.isRunning
+                            scope.launch {
+                                try {
+                                    val diagnostics = async(Dispatchers.IO) { checkNetwork(context, store, current) }
+                                    val results = SiteStatus.defaults().map { s ->
+                                        async(Dispatchers.IO) { MihomoCore.checkSite(current.mixedPort, viaProxy, s) }
+                                    }.awaitAll()
+                                    checks = diagnostics.await() + if (viaProxy) "检测路径 · 本机代理" else "检测路径 · 直连"
+                                    sites = results
+                                    snackbarMsg = "网站检测完成：${results.count { it.ok == true }}/${results.size} 可访问"
+                                } finally {
+                                    checking = false
                                 }
                             }
                         },
@@ -311,7 +336,7 @@ fun FlowProxyApp(
                             val text = MihomoCore.readDiagnosticLog(context, store)
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("FlowProxyLog", text))
-                            snackbarMsg = "完整诊断日志已复制到剪贴板"
+                            snackbarMsg = "已复制诊断摘要，请在分享前核对域名与 IP"
                         }
                     )
 
@@ -321,11 +346,11 @@ fun FlowProxyApp(
                         onSelectGroup = { selectedGroup = it },
                         onSelectNode = { group, node ->
                             scope.launch(Dispatchers.IO) {
-                                runCatching { MihomoCore.selectProxy(settings.controllerPort, group, node) }
+                                val switched = runCatching { MihomoCore.selectProxy(settings.controllerPort, group, node) }.isSuccess
                                 val snap = MihomoCore.fetchSnapshot(settings.controllerPort)
                                 withContext(Dispatchers.Main) {
                                     snapshot = snap
-                                    snackbarMsg = "已切换至 $node"
+                                    snackbarMsg = if (switched) "已切换至 $node" else "当前策略组不支持手动切换或内核未响应"
                                 }
                             }
                         },
@@ -344,31 +369,39 @@ fun FlowProxyApp(
                             }
                         },
                         onPickFastest = { group, candidates ->
-                            snackbarMsg = "正在从 ${candidates.size} 个节点中选最快..."
+                            snackbarMsg = "正在从 ${candidates.size} 个节点中择优…"
                             scope.launch(Dispatchers.IO) {
                                 val groupNames = snapshot.groups.map { it.name }.toSet()
                                 val valid = candidates.filter {
                                     !it.equals("DIRECT", true) && !it.equals("REJECT", true) && it !in groupNames
                                 }
-                                var bestName: String? = null
-                                var bestMs = Int.MAX_VALUE
+                                val history = snapshot.nodes
+                                val measured = mutableMapOf<String, Int>()
                                 valid.chunked(6).forEach { chunk ->
                                     val results = chunk.map { n ->
                                         async { n to MihomoCore.testNodeDelay(settings.controllerPort, n) }
                                     }.awaitAll()
                                     for ((n, ms) in results) {
-                                        if (ms != null && ms in 1 until bestMs) {
-                                            bestMs = ms
-                                            bestName = n
-                                        }
+                                        if (ms != null && ms > 0) measured[n] = ms
                                     }
                                 }
-                                if (bestName != null) {
-                                    runCatching { MihomoCore.selectProxy(settings.controllerPort, group.name, bestName!!) }
+                                val scores = measured.mapValues { (n, ms) -> rankDelay(history[n]?.delayHistory.orEmpty(), ms) }
+                                val best = scores.minByOrNull { it.value }
+                                if (best != null) {
+                                    // 当前节点差距小于 10% 时保持连接，减少频繁切换。
+                                    val keep = (scores[group.now] ?: Double.POSITIVE_INFINITY) <= best.value * 1.10
+                                    val chosen = if (keep) group.now else best.key
+                                    val switched = keep || runCatching {
+                                        MihomoCore.selectProxy(settings.controllerPort, group.name, chosen)
+                                    }.isSuccess
                                     val snap = MihomoCore.fetchSnapshot(settings.controllerPort)
                                     withContext(Dispatchers.Main) {
                                         snapshot = snap
-                                        snackbarMsg = "已切至最快节点：$bestName (${bestMs}ms)"
+                                        snackbarMsg = when {
+                                            !switched -> "切换失败，请检查策略组是否支持手动选择"
+                                            keep -> "当前节点表现稳定，继续使用 $chosen"
+                                            else -> "已择优切至 $chosen (${measured[chosen]} ms)"
+                                        }
                                     }
                                 } else {
                                     withContext(Dispatchers.Main) {
@@ -383,6 +416,7 @@ fun FlowProxyApp(
                         settings = settings,
                         apps = installedApps,
                         appsLoaded = appsLoaded,
+                        snapshot = snapshot,
                         onToggleApp = { pkg ->
                             val next = settings.excludedPackages.toMutableSet()
                             if (next.contains(pkg)) next.remove(pkg) else next.add(pkg)
@@ -393,19 +427,32 @@ fun FlowProxyApp(
                                 "已更新应用排除列表"
                             }
                         },
-                        onAddDomain = { dom ->
+                        onToggleRule = { rule ->
+                            updateSettings(settings.copy(domainRules = settings.domainRules.map {
+                                if (it == rule) it.copy(enabled = !it.enabled) else it
+                            }), reloadCore = true)
+                        },
+                        onWhitelist = { whitelist ->
+                            updateSettings(settings.copy(whitelist = whitelist), reloadCore = true)
+                        },
+                        onAddDomain = { dom, kind, target ->
                             val clean = dom.trim().lowercase()
-                            if (clean.isNotEmpty() && clean !in settings.excludedDomains) {
-                                updateSettings(
-                                    settings.copy(excludedDomains = listOf(clean) + settings.excludedDomains),
-                                    reloadCore = true
-                                )
-                                snackbarMsg = "已添加域名排除：$clean"
+                            if (clean.isEmpty() || clean.any { it == ',' || it.isWhitespace() || it.isISOControl() }) {
+                                snackbarMsg = "请输入有效域名"
+                            } else if (target.any { it == ',' || it.isISOControl() }) {
+                                snackbarMsg = "出口名称无效"
+                            } else {
+                                val old = settings.domainRules.find { it.kind == kind && it.pattern.equals(clean, true) }
+                                val rule = old?.copy(target = target, enabled = true)
+                                    ?: DomainRule(clean, kind = kind, target = target)
+                                updateSettings(settings.copy(domainRules = listOf(rule) + settings.domainRules.filterNot { it == old }),
+                                    reloadCore = true)
+                                snackbarMsg = "已保存分流规则：$clean"
                             }
                         },
                         onRemoveDomain = { dom ->
                             updateSettings(
-                                settings.copy(excludedDomains = settings.excludedDomains.filterNot { it == dom }),
+                                settings.copy(domainRules = settings.domainRules - dom),
                                 reloadCore = true
                             )
                         }
@@ -452,6 +499,18 @@ fun FlowProxyApp(
                                 }
                             }
                         },
+                        onRestore = { profile ->
+                            scope.launch {
+                                try {
+                                    val restored = withContext(Dispatchers.IO) { store.restorePrevious(profile, settings) }
+                                    val profiles = settings.profiles.map { if (it.id == restored.id) restored else it }
+                                    updateSettings(settings.copy(profiles = profiles), reloadCore = settings.activeProfileId == restored.id)
+                                    snackbarMsg = "已恢复上一版订阅并暂停自动更新"
+                                } catch (e: Exception) {
+                                    snackbarMsg = "恢复失败：${e.message}"
+                                }
+                            }
+                        },
                         onDelete = { id ->
                             val remain = settings.profiles.filterNot { it.id == id }
                             val active = if (settings.activeProfileId == id) remain.firstOrNull()?.id else settings.activeProfileId
@@ -486,7 +545,7 @@ fun FlowProxyApp(
                             val text = MihomoCore.readDiagnosticLog(context, store)
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("FlowProxyLog", text))
-                            snackbarMsg = "完整诊断日志已复制到剪贴板"
+                            snackbarMsg = "已复制诊断摘要，请在分享前核对域名与 IP"
                         },
                         onCheckUpdate = {
                             scope.launch(Dispatchers.IO) {
@@ -507,12 +566,12 @@ fun FlowProxyApp(
                                 }
                             }
                         },
-                        onDownloadUpdate = { url ->
+                        onDownloadUpdate = { info ->
                             updating = true
                             snackbarMsg = "正在下载新版 APK..."
                             scope.launch(Dispatchers.IO) {
                                 try {
-                                    AppUpdater.downloadAndInstallApk(context, url, settings.mixedPort, snapshot.running)
+                                    AppUpdater.downloadAndInstallApk(context, info, settings.mixedPort, snapshot.running)
                                 } catch (e: Exception) {
                                     withContext(Dispatchers.Main) {
                                         snackbarMsg = "下载更新失败：${e.message}"
@@ -535,11 +594,18 @@ private fun DashboardScreen(
     snapshot: RuntimeSnapshot,
     vpnRunning: Boolean,
     sites: List<SiteStatus>,
+    usageFile: java.io.File,
+    onSceneChange: (AppSettings, String, Boolean) -> Unit,
+    checks: List<String>,
+    checking: Boolean,
     onToggleVpn: () -> Unit,
     onSelectMode: (ProxyMode) -> Unit,
     onCheckSites: () -> Unit,
     onCopyDiagnosticLog: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
+    var traces by remember(snapshot.running) { mutableStateOf<List<RouteTrace>?>(null) }
+    var traceError by remember(snapshot.running) { mutableStateOf(false) }
     val activeName = settings.profiles.firstOrNull { it.id == settings.activeProfileId }?.name
         ?: "未导入订阅（请先前往「订阅」页）"
 
@@ -588,7 +654,7 @@ private fun DashboardScreen(
                             )
                             Spacer(Modifier.height(6.dp))
                             OutlinedButton(onClick = onCopyDiagnosticLog) {
-                                Text("复制完整诊断日志")
+                                Text("复制诊断摘要")
                             }
                         }
                     }
@@ -597,6 +663,39 @@ private fun DashboardScreen(
                         Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
                         Text(if (vpnRunning) "停止" else "启动")
+                    }
+                }
+            }
+        }
+
+        item { ScenesCard(settings, onSceneChange) }
+        item { UsageCard(usageFile, vpnRunning) }
+
+        if (snapshot.running) {
+            item {
+                Card(shape = RoundedCornerShape(20.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("分流追踪", modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                            TextButton(onClick = {
+                                scope.launch {
+                                    traces = runCatching {
+                                        withContext(Dispatchers.IO) { MihomoCore.traces(settings.controllerPort) }
+                                    }.getOrNull()
+                                    traceError = traces == null
+                                }
+                            }) { Text(if (traces == null) "查看当前连接" else "刷新") }
+                            if (traces != null) TextButton(onClick = { traces = null }) { Text("收起") }
+                        }
+                        when {
+                            traceError -> Text("读取失败，请检查内核状态")
+                            traces == null -> Text("仅按需显示最多 20 条连接，不记录域名历史。", style = MaterialTheme.typography.bodySmall)
+                            traces.isNullOrEmpty() -> Text("暂无活跃连接")
+                            else -> traces.orEmpty().forEach { trace ->
+                                Text(trace.host, fontWeight = FontWeight.Medium)
+                                Text(trace.rule + " → " + trace.outbound, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
                 }
             }
@@ -628,11 +727,12 @@ private fun DashboardScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("常用网站服务状态", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        FilledTonalButton(onClick = onCheckSites) {
-                            Text("一键检测")
+                        Text("网络诊断", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        FilledTonalButton(onClick = onCheckSites, enabled = !checking) {
+                            Text(if (checking) "检测中" else "一键检测")
                         }
                     }
+                    checks.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
                     sites.chunked(2).forEach { rowSites ->
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             rowSites.forEach { s ->
@@ -649,7 +749,7 @@ private fun DashboardScreen(
                                         Text(s.name, style = MaterialTheme.typography.bodyMedium)
                                         val txt = when (s.ok) {
                                             true -> "${s.latencyMs ?: 0}ms"
-                                            false -> "不可达"
+                                            false -> s.detail ?: "不可达"
                                             null -> "未测"
                                         }
                                         val col = when (s.ok) {
@@ -707,14 +807,14 @@ private fun ProxiesScreen(
             OutlinedTextField(
                 value = search,
                 onValueChange = { search = it },
-                placeholder = { Text("搜节点（如 美国）再点最快...") },
+                placeholder = { Text("搜节点（如 美国）再点择优") },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
             if (group != null) {
                 val filteredNow = group.all.filter { search.isBlank() || it.contains(search, ignoreCase = true) }
                 Button(onClick = { onPickFastest(group, filteredNow) }) {
-                    Text("最快")
+                    Text("择优")
                 }
                 FilledTonalButton(onClick = { onTestAll(group) }) {
                     Text("测速")
@@ -761,13 +861,18 @@ private fun RulesScreen(
     apps: List<InstalledAppInfo>,
     appsLoaded: Boolean,
     onToggleApp: (String) -> Unit,
-    onAddDomain: (String) -> Unit,
-    onRemoveDomain: (String) -> Unit
+    snapshot: RuntimeSnapshot,
+    onAddDomain: (String, String, String) -> Unit,
+    onToggleRule: (DomainRule) -> Unit,
+    onWhitelist: (Boolean) -> Unit,
+    onRemoveDomain: (DomainRule) -> Unit
 ) {
     var tab by remember { mutableIntStateOf(0) } // 0=应用排除, 1=域名排除
     var search by remember { mutableStateOf("") }
     var showSystem by remember { mutableStateOf(false) }
     var domainInput by remember { mutableStateOf("") }
+    var target by remember { mutableStateOf("DIRECT") }
+    var kind by remember { mutableStateOf("domain_suffix") }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -779,7 +884,7 @@ private fun RulesScreen(
             FilterChip(
                 selected = tab == 1,
                 onClick = { tab = 1 },
-                label = { Text("域名排除 (${settings.excludedDomains.size})") }
+                label = { Text("域名分流 (${settings.domainRules.size})") }
             )
         }
 
@@ -850,6 +955,22 @@ private fun RulesScreen(
                 }
             }
         } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("白名单 · 未匹配的请求直连", modifier = Modifier.weight(1f))
+                Switch(checked = settings.whitelist, onCheckedChange = onWhitelist)
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("domain_suffix" to "后缀", "domain" to "精确", "domain_keyword" to "关键词").forEach { (key, label) ->
+                    FilterChip(selected = key == kind, onClick = { kind = key }, label = { Text(label) })
+                }
+            }
+            val targets = listOf("DIRECT", "REJECT", "") + snapshot.groups.map { it.name }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                targets.distinct().forEach { name ->
+                    FilterChip(selected = name == target, onClick = { target = name },
+                        label = { Text(name.ifEmpty { "跟随模式" }) })
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = domainInput,
@@ -860,7 +981,7 @@ private fun RulesScreen(
                 )
                 Button(onClick = {
                     if (domainInput.isNotBlank()) {
-                        onAddDomain(domainInput)
+                        onAddDomain(domainInput, kind, target)
                         domainInput = ""
                     }
                 }) {
@@ -869,17 +990,21 @@ private fun RulesScreen(
             }
 
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(settings.excludedDomains) { dom ->
+                items(settings.domainRules) { dom ->
                     Card(shape = RoundedCornerShape(14.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
-                                Text(dom, fontWeight = FontWeight.Medium)
-                                Text("DOMAIN-SUFFIX,$dom,DIRECT", style = MaterialTheme.typography.labelSmall)
+                            Column(modifier = Modifier.weight(1f)) {
+                                val target = dom.target.ifBlank { if (settings.whitelist) "默认代理组" else "DIRECT" }
+                                Text(dom.pattern, fontWeight = FontWeight.Medium)
+                                Text(listOfNotNull(dom.label, target, if (!dom.enabled) "停用" else null)
+                                    .joinToString(" · "), style = MaterialTheme.typography.labelSmall)
+                                if (dom.note.isNotBlank()) Text(dom.note, style = MaterialTheme.typography.bodySmall)
                             }
+                            Switch(checked = dom.enabled, onCheckedChange = { onToggleRule(dom) })
                             IconButton(onClick = { onRemoveDomain(dom) }) {
                                 Icon(Icons.Rounded.Delete, contentDescription = "删除")
                             }
@@ -898,6 +1023,7 @@ private fun ProfilesScreen(
     onSelect: (String) -> Unit,
     onRefresh: (ProfileItem) -> Unit,
     onDelete: (String) -> Unit,
+    onRestore: (ProfileItem) -> Unit,
     onSetAutoUpdate: (String, Int) -> Unit
 ) {
     var name by remember { mutableStateOf("") }
@@ -964,6 +1090,11 @@ private fun ProfilesScreen(
                             if (!active) {
                                 TextButton(onClick = { onSelect(prof.id) }) { Text("启用") }
                             }
+                            if (java.io.File(prof.filePath + ".previous").isFile) {
+                                IconButton(onClick = { onRestore(prof) }) {
+                                    Icon(Icons.Rounded.Restore, contentDescription = "恢复上一版并暂停自动更新")
+                                }
+                            }
                             IconButton(onClick = { onRefresh(prof) }) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = "更新")
                             }
@@ -1021,7 +1152,7 @@ private fun SettingsScreen(
     onImportBackup: () -> Unit,
     onCopyLog: () -> Unit,
     onCheckUpdate: () -> Unit,
-    onDownloadUpdate: (String) -> Unit
+    onDownloadUpdate: (AndroidUpdateInfo) -> Unit
 ) {
     var ua by remember(settings.userAgent) { mutableStateOf(settings.userAgent) }
     var lanUrl by remember { mutableStateOf("") }
@@ -1035,7 +1166,7 @@ private fun SettingsScreen(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("跨端同步与配置备份", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "与电脑处于同一 Wi-Fi 时，扫码即可一键同步订阅和域名排除；也可导出/导入 JSON 备份。",
+                        "请仅在可信网络扫码。同步将合并订阅、应用排除和域名分流，同名规则以导入内容为准。备份含订阅链接，请妥善保管。",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1104,7 +1235,7 @@ private fun SettingsScreen(
                                 }
                                 if (!updateInfo.apkDownloadUrl.isNullOrBlank()) {
                                     Button(
-                                        onClick = { onDownloadUpdate(updateInfo.apkDownloadUrl) },
+                                        onClick = { onDownloadUpdate(updateInfo) },
                                         enabled = !updating
                                     ) {
                                         Text(if (updating) "下载中..." else "立即下载并安装更新")
@@ -1114,7 +1245,7 @@ private fun SettingsScreen(
                         }
                     }
                     OutlinedButton(onClick = onCopyLog, modifier = Modifier.fillMaxWidth()) {
-                        Text("一键复制完整内核诊断日志")
+                        Text("一键复制诊断摘要")
                     }
                 }
             }

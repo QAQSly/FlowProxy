@@ -34,15 +34,12 @@ impl FlowProxyApp {
         let mut per_app: std::collections::HashMap<String, (usize, u64)> =
             std::collections::HashMap::new();
         for c in &self.connections.connections {
-            let is_direct = c
-                .chains
-                .last()
-                .map(|s| s.eq_ignore_ascii_case("DIRECT"))
-                .unwrap_or(true);
-            if is_direct {
-                direct_count += 1;
-            } else {
-                proxy_count += 1;
+            if let Some(endpoint) = c.chains.last() {
+                if endpoint.eq_ignore_ascii_case("DIRECT") {
+                    direct_count += 1;
+                } else {
+                    proxy_count += 1;
+                }
             }
             let app_key = if c.process.is_empty() {
                 "未知进程".to_string()
@@ -66,14 +63,10 @@ impl FlowProxyApp {
             .connections
             .iter()
             .filter(|c| {
-                let is_direct = c
-                    .chains
-                    .last()
-                    .map(|s| s.eq_ignore_ascii_case("DIRECT"))
-                    .unwrap_or(true);
+                let route = c.chains.last().map(|s| s.eq_ignore_ascii_case("DIRECT"));
                 let route_ok = match self.conn_route_filter {
-                    1 => !is_direct,
-                    2 => is_direct,
+                    1 => route == Some(false),
+                    2 => route == Some(true),
                     _ => true,
                 };
                 if !route_ok {
@@ -397,7 +390,7 @@ impl FlowProxyApp {
                     .gap(px(8.))
                     .children(filtered.into_iter().enumerate().map(|(i, conn)| {
                         let chain_text = if conn.chains.is_empty() {
-                            "DIRECT".to_string()
+                            "出口未报告".to_string()
                         } else {
                             conn.chains.join(" → ")
                         };
@@ -561,6 +554,12 @@ impl FlowProxyApp {
                                                     "出站链路：{}  ·  命中规则：{}",
                                                     chain_text, rule_text
                                                 )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(p.primary)
+                                                .child(crate::routing::explain(conn, &self.settings)),
                                         )
                                         .when(!conn.process_path.is_empty(), |el2| {
                                             el2.child(

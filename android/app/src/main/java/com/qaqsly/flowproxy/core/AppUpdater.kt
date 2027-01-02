@@ -2,6 +2,7 @@ package com.qaqsly.flowproxy.core
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import androidx.core.content.FileProvider
 import com.qaqsly.flowproxy.BuildConfig
 import okhttp3.OkHttpClient
@@ -15,6 +16,7 @@ import java.util.concurrent.TimeUnit
 data class AndroidUpdateInfo(
     val latestVersion: String,
     val apkDownloadUrl: String?,
+    val digest: String?,
     val releaseNotes: String
 )
 
@@ -60,31 +62,66 @@ object AppUpdater {
             val notes = j.optString("body", "").lines().take(5).joinToString("\n")
             val assets = j.optJSONArray("assets")
             var apkUrl: String? = null
+            var digest: String? = null
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val a = assets.getJSONObject(i)
-                    if (a.optString("name", "").endsWith(".apk")) {
+                    if (a.optString("name") == "FlowProxy-android-arm64.apk") {
                         apkUrl = a.optString("browser_download_url", "")
+                        digest = a.optString("digest")
                         break
                     }
                 }
             }
-            return AndroidUpdateInfo(tag, apkUrl, notes)
+            return AndroidUpdateInfo(tag, apkUrl, digest, notes)
         }
     }
 
-    fun downloadAndInstallApk(context: Context, apkUrl: String, proxyPort: Int, useProxy: Boolean) {
+    fun downloadAndInstallApk(context: Context, info: AndroidUpdateInfo, proxyPort: Int, useProxy: Boolean) {
+        val apkUrl = requireNotNull(info.apkDownloadUrl)
+        val digest = requireNotNull(info.digest?.takeIf { ReleaseIntegrity.validDigest(it) }) {
+            "发布包缺少有效 SHA-256，已取消安装"
+        }
+        require(apkUrl.startsWith("https://github.com/QAQSly/FlowProxy/releases/download/"))
         val req = Request.Builder()
             .url(apkUrl)
             .header("User-Agent", "FlowProxy-Android/$CURRENT_VERSION")
             .build()
-        val outFile = File(context.cacheDir, "FlowProxy-update.apk")
-        buildClient(proxyPort, useProxy, 180).newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("下载 APK 失败: HTTP ${resp.code}")
-            val body = resp.body ?: throw IllegalStateException("下载响应为空")
-            outFile.outputStream().use { out -> body.byteStream().copyTo(out) }
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 86_400_000L }
+            ?.forEach { it.delete() }
+        val outFile = File.createTempFile("FlowProxy-", ".apk", dir)
+        try {
+            buildClient(proxyPort, useProxy, 180).newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("下载 APK 失败: HTTP ${resp.code}")
+                val body = resp.body ?: throw IllegalStateException("下载响应为空")
+                outFile.outputStream().use { out -> body.byteStream().copyTo(out) }
+            }
+            ReleaseIntegrity.checkDigest(outFile, digest)
+            checkPackage(context, outFile)
+            openInstaller(context, outFile)
+        } catch (e: Exception) {
+            outFile.delete()
+            throw e
         }
+    }
 
+    @Suppress("DEPRECATION")
+    private fun checkPackage(context: Context, apk: File) {
+        val pm = context.packageManager
+        val flags = PackageManager.GET_SIGNING_CERTIFICATES
+        val current = pm.getPackageInfo(context.packageName, flags)
+        val candidate = checkNotNull(pm.getPackageArchiveInfo(apk.absolutePath, flags)) { "安装包无效" }
+        check(candidate.packageName == current.packageName && candidate.longVersionCode > current.longVersionCode) {
+            "安装包身份或版本不符"
+        }
+        val installed = current.signingInfo?.apkContentsSigners?.toSet().orEmpty()
+        check(installed.isNotEmpty() && candidate.signingInfo?.apkContentsSigners?.toSet() == installed) {
+            "安装包签名与当前应用不符"
+        }
+    }
+
+    private fun openInstaller(context: Context, outFile: File) {
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",

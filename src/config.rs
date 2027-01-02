@@ -3,6 +3,8 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Local;
 use serde_yaml::{Mapping, Value};
 use std::fs;
+use std::io::Write;
+use std::path::Path;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -37,7 +39,7 @@ pub fn load_settings() -> AppSettings {
 pub fn save_settings(settings: &AppSettings) -> Result<()> {
     let path = settings_path();
     let json = serde_json::to_string_pretty(settings)?;
-    fs::write(path, json)?;
+    atomic_write(&path, json.as_bytes())?;
     Ok(())
 }
 
@@ -111,20 +113,19 @@ fn parse_subscription_userinfo(header_val: Option<&str>) -> (Option<u64>, Option
 pub fn download_subscription(
     name: &str,
     url: &str,
-    user_agent: &str,
-    verify_tls: bool,
+    settings: &AppSettings,
 ) -> Result<ProfileItem> {
     let url = url.trim();
     if url.is_empty() {
         return Err(anyhow!("订阅链接不能为空"));
     }
 
-    let client = build_sub_client(user_agent, verify_tls)?;
+    let client = build_sub_client(&settings.user_agent, settings.verify_tls)?;
 
     let resp = client
         .get(url)
         .send()
-        .with_context(|| format!("拉取订阅失败: {}", url))?;
+        .map_err(|e| e.without_url()).context("拉取订阅失败")?;
 
     if !resp.status().is_success() {
         return Err(anyhow!("订阅服务器返回状态码: {}", resp.status()));
@@ -150,7 +151,8 @@ pub fn download_subscription(
 
     let id = Uuid::new_v4().to_string();
     let profile_path = app_data_dir().join("profiles").join(format!("{}.yaml", id));
-    fs::write(&profile_path, &body)?;
+    validate_profile(&body, settings)?;
+    atomic_write(&profile_path, body.as_bytes())?;
 
     let now = Local::now();
     let display_name = if name.trim().is_empty() {
@@ -177,12 +179,11 @@ pub fn download_subscription(
 /// 更新已有订阅
 pub fn refresh_subscription(
     profile: &ProfileItem,
-    user_agent: &str,
-    verify_tls: bool,
+    settings: &AppSettings,
 ) -> Result<ProfileItem> {
-    let client = build_sub_client(user_agent, verify_tls)?;
+    let client = build_sub_client(&settings.user_agent, settings.verify_tls)?;
 
-    let resp = client.get(&profile.url).send()?;
+    let resp = client.get(&profile.url).send().map_err(|e| e.without_url())?;
     if !resp.status().is_success() {
         return Err(anyhow!("更新失败，状态码: {}", resp.status()));
     }
@@ -204,7 +205,7 @@ pub fn refresh_subscription(
         .map(|s| s.len())
         .unwrap_or(0);
 
-    fs::write(&profile.file_path, &body)?;
+    commit_profile(Path::new(&profile.file_path), &body, |s| validate_profile(s, settings))?;
 
     let now = Local::now();
     let mut updated = profile.clone();
@@ -225,12 +226,12 @@ pub fn refresh_subscription(
 
 /// 将当前激活的订阅 YAML 与 FlowProxy 的核心设置（端口、模式、TUN、应用排除规则）合并，
 /// 输出可供 mihomo 直接加载的 runtime_config.yaml。
-pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
+fn active_yaml(settings: &AppSettings) -> Result<Value> {
     let base_yaml = if let Some(active_id) = &settings.active_profile_id {
         if let Some(profile) = settings.profiles.iter().find(|p| &p.id == active_id) {
             let content = fs::read_to_string(&profile.file_path)
                 .with_context(|| format!("无法读取订阅文件: {}", profile.file_path))?;
-            serde_yaml::from_str::<Value>(&content).unwrap_or_else(|_| Value::Mapping(Mapping::new()))
+            serde_yaml::from_str::<Value>(&content).context("订阅无效，请恢复上一版")?
         } else {
             default_minimal_yaml()
         }
@@ -238,9 +239,13 @@ pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
         default_minimal_yaml()
     };
 
+    Ok(base_yaml)
+}
+
+fn render_runtime(settings: &AppSettings, base_yaml: Value) -> Result<String> {
     let mut root = match base_yaml {
         Value::Mapping(map) => map,
-        _ => Mapping::new(),
+        _ => return Err(anyhow!("订阅必须包含 YAML 配置对象")),
     };
 
     // 1. 清理原订阅可能自带的旧端口与 secret，避免与 FlClash 抢 7890/7891 或导致控制 API 401
@@ -445,9 +450,13 @@ pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
 
     root.insert(Value::String("rules".into()), Value::Sequence(merged_rules));
 
+    Ok(serde_yaml::to_string(&Value::Mapping(root))?)
+}
+
+pub fn generate_runtime_config(settings: &AppSettings) -> Result<PathBuf> {
+    let rendered = render_runtime(settings, active_yaml(settings)?)?;
     let out_path = runtime_config_path();
-    let rendered = serde_yaml::to_string(&Value::Mapping(root))?;
-    fs::write(&out_path, rendered)?;
+    atomic_write(&out_path, rendered.as_bytes())?;
     Ok(out_path)
 }
 
@@ -473,4 +482,115 @@ rules:
   - MATCH,DIRECT
 "#;
     serde_yaml::from_str(raw).unwrap_or(Value::Mapping(Mapping::new()))
+}
+
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut stage = tempfile::NamedTempFile::new_in(path.parent().context("文件路径无效")?)?;
+    stage.write_all(bytes)?;
+    stage.as_file().sync_all()?;
+    stage.persist(path)?;
+    Ok(())
+}
+
+fn commit_profile(path: &Path, body: &str, validate: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    validate(body)?;
+    let current = fs::read(path)?;
+    if current != body.as_bytes() {
+        atomic_write(&path.with_extension("previous.yaml"), &current)?;
+        atomic_write(path, body.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn restore_profile(profile: &ProfileItem, settings: &AppSettings) -> Result<ProfileItem> {
+    let path = Path::new(&profile.file_path);
+    let previous = fs::read_to_string(path.with_extension("previous.yaml")).context("没有可恢复的订阅副本")?;
+    commit_profile(path, &previous, |s| validate_profile(s, settings))?;
+    let mut restored = profile.clone();
+    restored.node_count = serde_yaml::from_str::<Value>(&previous)?.get("proxies")
+        .and_then(Value::as_sequence).map_or(0, Vec::len);
+    restored.auto_update_hours = 0;
+    restored.updated_at = format!("{}（已恢复，自动更新已暂停）", Local::now().format("%Y-%m-%d %H:%M"));
+    Ok(restored)
+}
+
+pub fn validate_profile(body: &str, settings: &AppSettings) -> Result<()> {
+    let yaml: Value = serde_yaml::from_str(body).context("订阅 YAML 格式无效")?;
+    anyhow::ensure!(yaml.get("proxies").and_then(Value::as_sequence).is_some_and(|s| !s.is_empty())
+        || yaml.get("proxy-providers").and_then(Value::as_mapping).is_some_and(|m| !m.is_empty()),
+        "订阅没有节点或节点提供者");
+    validate_rendered(settings, render_runtime(settings, yaml)?)
+}
+
+pub fn validate_settings(settings: &AppSettings) -> Result<()> {
+    validate_rendered(settings, render_runtime(settings, active_yaml(settings)?)?)
+}
+
+fn validate_rendered(settings: &AppSettings, rendered: String) -> Result<()> {
+    use crate::mihomo::MihomoManager;
+    use std::process::{Command, Stdio};
+    let bin = MihomoManager::resolve_binary(settings).context("请先安装 Mihomo 内核，以便验证配置")?;
+    let dir = app_data_dir();
+    MihomoManager::prepare_geoip(&dir)?;
+    let mut stage = tempfile::Builder::new().suffix(".yaml").tempfile_in(&dir)?;
+    stage.write_all(rendered.as_bytes())?;
+    let path = stage.into_temp_path();
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.arg("-t").arg("-d").arg(&dir).arg("-f").arg(&path)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().context("无法运行 Mihomo 配置检查")?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            anyhow::ensure!(status.success(), "内核拒绝配置，请检查分流目标和订阅规则");
+            return Ok(());
+        }
+        if start.elapsed().as_secs() >= 30 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("检查超时，请检查规则资源是否可用"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    #[test]
+    fn invalid_update_keeps_both_generations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("test.yaml");
+        fs::write(&file, "first")?;
+        commit_profile(&file, "second", |_| Ok(()))?;
+        assert!(commit_profile(&file, "bad", |_| Err(anyhow!("invalid"))).is_err());
+        assert_eq!(fs::read_to_string(&file)?, "second");
+        assert_eq!(fs::read_to_string(file.with_extension("previous.yaml"))?, "first");
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_keeps_custom_route_ahead_of_subscription() -> Result<()> {
+        let mut settings = AppSettings::default();
+        settings.app_exclusions.clear();
+        let domain = &mut settings.domain_exclusions[0];
+        domain.pattern = "example.org".into();
+        domain.target = "REJECT".into();
+        let rendered: Value = serde_yaml::from_str(&render_runtime(&settings, default_minimal_yaml())?)?;
+        assert_eq!(rendered["rules"][0].as_str(), Some("DOMAIN-SUFFIX,example.org,REJECT"));
+        assert_eq!(rendered["rules"][1].as_str(), Some("MATCH,DIRECT"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_empty_subscription_and_html() {
+        for input in ["<html>login</html>", "proxies: []", "error: expired"] {
+            assert!(validate_profile(input, &AppSettings::default()).is_err());
+        }
+    }
 }

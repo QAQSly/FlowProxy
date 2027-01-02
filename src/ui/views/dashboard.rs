@@ -350,7 +350,7 @@ impl FlowProxyApp {
                                     }
                                     Some(false) => (
                                         p.error,
-                                        "不可达".to_string(),
+                                        site.reason.clone().unwrap_or_else(|| "不可达".into()),
                                         p.error_container,
                                         p.error,
                                     ),

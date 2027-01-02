@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod data;
+mod diagnostics;
+mod routing;
 mod mcp;
 mod mihomo;
 mod model;
@@ -69,6 +72,10 @@ impl AssetSource for FlowAssets {
 }
 
 fn main() {
+    // Allow the previous instance to close its controller and save traffic totals.
+    if std::env::args().any(|a| a == "--updated") {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
     // 支持 `FlowProxy-windows-x64.exe --mcp` 作为标准 MCP (stdio) 服务端运行，供 AI 客户端调用
     if std::env::args().any(|a| a == "--mcp") {
         mcp::run_stdio_server();

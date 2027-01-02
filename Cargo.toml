@@ -1,6 +1,6 @@
 [package]
 name = "flowproxy"
-version = "0.7.2"
+version = "1.0.0"
 edition = "2024"
 description = "A clean cross-platform proxy client for Windows and Android."
 
@@ -10,6 +10,7 @@ embed-core = []
 embed-geoip = []
 
 [dependencies]
+ring = "0.17"
 gpui-kit = "1.2.0"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
